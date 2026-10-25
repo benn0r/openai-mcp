@@ -1,0 +1,148 @@
+name: Build, test and publish
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ gitea.workflow }}-${{ gitea.ref }}
+  cancel-in-progress: true
+
+env:
+  TEST_IMAGE: openai-mcp-ci:${{ gitea.run_id }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Lint, format and typecheck before build
+        run: |
+          npm run lint
+          npm run format:check
+          node --check scripts/e2e.mjs
+          node --check scripts/fake-openai.mjs
+          sh -n scripts/test-container.sh
+          docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image once
+        env:
+          SERVER_URL: ${{ gitea.server_url }}
+          REPOSITORY: ${{ gitea.repository }}
+          COMMIT: ${{ gitea.sha }}
+        run: |
+          docker buildx build --load \
+            --build-arg REVISION="$COMMIT" \
+            --build-arg SOURCE_URL="$SERVER_URL/$REPOSITORY" \
+            --tag "$TEST_IMAGE" .
+          docker image ls "$TEST_IMAGE"
+          docker save "$TEST_IMAGE" | gzip -1 > image.tar.gz
+          docker image rm "$TEST_IMAGE"
+      - uses: actions/upload-artifact@v3
+        with:
+          name: tested-image
+          path: image.tar.gz
+          retention-days: 2
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Unit tests
+        run: npm test
+
+  test-e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TEST_CONTAINER: openai-mcp-ci-${{ gitea.run_id }}-${{ gitea.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx playwright install --with-deps chromium
+      - name: Download tested image
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v3
+        with:
+          name: tested-image
+      # The artifact service intermittently answers 404; one retry is enough in practice.
+      - name: Retry image download
+        if: steps.download.outcome == 'failure'
+        uses: actions/download-artifact@v3
+        with:
+          name: tested-image
+      - run: gzip -dc image.tar.gz | docker load
+      - run: sh scripts/test-container.sh
+      - name: Remove disposable CI container
+        if: always()
+        run: |
+          docker rm -f "$TEST_CONTAINER" || true
+          docker volume rm "${TEST_CONTAINER}-data" || true
+          docker image rm "$TEST_IMAGE" || true
+
+  publish-image:
+    needs: [test, test-e2e]
+    if: gitea.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download tested image
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v3
+        with:
+          name: tested-image
+      - name: Retry image download
+        if: steps.download.outcome == 'failure'
+        uses: actions/download-artifact@v3
+        with:
+          name: tested-image
+      - name: Publish the tested artifact
+        env:
+          SERVER_URL: ${{ gitea.server_url }}
+          REPOSITORY: ${{ gitea.repository }}
+          COMMIT: ${{ gitea.sha }}
+          REF: ${{ gitea.ref }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          registry="${SERVER_URL#https://}"
+          registry="${registry#http://}"
+          image=$(printf '%s/%s' "$registry" "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          printf '%s' "$REGISTRY_TOKEN" | docker login "$registry" -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout "$registry"; docker image rm "$TEST_IMAGE" "$image:$COMMIT" "$image:latest" >/dev/null 2>&1 || true' EXIT
+          gzip -dc image.tar.gz | docker load
+          docker tag "$TEST_IMAGE" "$image:$COMMIT"
+          docker push "$image:$COMMIT"
+          printf 'Published %s:%s\n' "$image" "$COMMIT"
+          if [ "$REF" = "refs/heads/main" ]; then
+            docker tag "$TEST_IMAGE" "$image:latest"
+            docker push "$image:latest"
+            printf 'Published %s:latest\n' "$image"
+          fi
