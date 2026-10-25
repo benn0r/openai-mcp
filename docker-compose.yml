@@ -1,0 +1,29 @@
+# Template for local use and as a starting point for a manual deployment. Placeholders only; put real
+# values in an untracked .env file or in the deployment platform's secret settings.
+services:
+  openai-mcp:
+    image: ${OPENAI_MCP_IMAGE:-openai-mcp:local}
+    build: .
+    user: "1000:1000"
+    read_only: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      MCP_ACCESS_KEY: ${MCP_ACCESS_KEY:?Set MCP_ACCESS_KEY to a random value of at least 32 characters}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+      OPENAI_MCP_DAILY_LIMIT_USD: ${OPENAI_MCP_DAILY_LIMIT_USD:-5}
+      OPENAI_MCP_MONTHLY_LIMIT_USD: ${OPENAI_MCP_MONTHLY_LIMIT_USD:-50}
+      TZ: ${TZ:-UTC}
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=1777
+    volumes:
+      - data:/data
+    mem_limit: 512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  data:

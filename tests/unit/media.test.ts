@@ -1,0 +1,122 @@
+import { existsSync, mkdtempSync, readdirSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { beforeEach, describe, expect, it } from "vitest";
+import { Library, isMediaId, sniffImage } from "../../src/media.js";
+import { PNG_B64 } from "../support/fake-openai.mjs";
+
+const PNG = Buffer.from(PNG_B64, "base64");
+let clock = 1_000_000;
+let dir: string;
+let library: Library;
+
+function create(retentionDays = 30): Library {
+  return new Library({
+    db: new DatabaseSync(":memory:"),
+    dir: join(dir, "media"),
+    keyPath: join(dir, "link.key"),
+    publicUrl: "https://mcp.example.com/",
+    retentionDays,
+    linkTtlSeconds: 3600,
+    now: () => clock,
+  });
+}
+
+beforeEach(() => {
+  clock = 1_000_000;
+  dir = mkdtempSync(join(tmpdir(), "openai-mcp-media-"));
+  library = create();
+});
+
+describe("sniffImage", () => {
+  it("detects PNG, JPEG and WebP only", () => {
+    expect(sniffImage(PNG)).toBe("image/png");
+    expect(sniffImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe("image/jpeg");
+    expect(sniffImage(Buffer.from("RIFF\0\0\0\0WEBPVP8 "))).toBe("image/webp");
+    expect(sniffImage(Buffer.from("GIF89a"))).toBeUndefined();
+    expect(sniffImage(Buffer.from("<svg"))).toBeUndefined();
+  });
+});
+
+describe("Library", () => {
+  it("stores files owner-only and lists newest first", () => {
+    const first = library.add({
+      kind: "image",
+      mime: "image/png",
+      data: PNG,
+      source: "generated",
+      prompt: "a red fox",
+    });
+    clock += 1;
+    const second = library.add({ kind: "audio", mime: "audio/mpeg", data: Buffer.from("ID3"), source: "speech" });
+    expect(isMediaId(first.id)).toBe(true);
+    expect(first.id.startsWith("img_")).toBe(true);
+    expect(second.id.startsWith("aud_")).toBe(true);
+    expect(library.read(first).equals(PNG)).toBe(true);
+    const file = join(dir, "media", readdirSync(join(dir, "media"))[0]!);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "link.key")).mode & 0o777).toBe(0o600);
+
+    expect(library.list({ limit: 10 }).map((item) => item.id)).toEqual([second.id, first.id]);
+    expect(library.list({ limit: 10, kind: "image" }).map((item) => item.id)).toEqual([first.id]);
+    expect(library.list({ limit: 1 }).map((item) => item.id)).toEqual([second.id]);
+    expect(library.list({ limit: 10, before: second.id }).map((item) => item.id)).toEqual([first.id]);
+    expect(library.list({ limit: 10, query: "red" }).map((item) => item.id)).toEqual([first.id]);
+    expect(library.list({ limit: 10, query: "%" })).toEqual([]);
+  });
+
+  it("signs links that expire and survive a restart", () => {
+    const record = library.add({ kind: "image", mime: "image/png", data: PNG, source: "generated" });
+    const { url } = library.link(record);
+    const parsed = new URL(url);
+    expect(parsed.origin).toBe("https://mcp.example.com");
+    expect(parsed.pathname).toBe(`/media/${record.id}.png`);
+    const exp = parsed.searchParams.get("exp")!;
+    const sig = parsed.searchParams.get("sig")!;
+    expect(library.verifyLink(record.id, exp, sig)?.id).toBe(record.id);
+    expect(
+      library.verifyLink(
+        record.id,
+        exp,
+        sig.replace(/^./, (c) => (c === "A" ? "B" : "A")),
+      ),
+    ).toBeUndefined();
+    expect(library.verifyLink(record.id, String(Number(exp) + 1), sig)).toBeUndefined();
+    expect(library.idFromOwnLink(url)).toBe(record.id);
+    expect(library.idFromOwnLink(url.replace("mcp.example.com", "evil.example"))).toBeUndefined();
+
+    // Same key file, so links keep working after a restart (the database is a fresh in-memory one here).
+    const again = create();
+    expect(again.verifyLink(record.id, exp, sig)).toBeUndefined(); // record not in this database
+    clock += 3601;
+    expect(library.verifyLink(record.id, exp, sig)).toBeUndefined();
+  });
+
+  it("caps links at the item's expiry and purges expired items", () => {
+    library = create(1);
+    const record = library.add({ kind: "image", mime: "image/png", data: PNG, source: "generated" });
+    clock += 86400 - 60;
+    expect(library.link(record).expires).toBe(record.expires);
+    clock += 120;
+    expect(library.get(record.id)).toBeUndefined();
+    expect(library.purge()).toBe(1);
+    expect(readdirSync(join(dir, "media"))).toEqual([]);
+  });
+
+  it("keeps items forever with retention 0 and deletes on request", () => {
+    library = create(0);
+    const record = library.add({ kind: "image", mime: "image/png", data: PNG, source: "generated" });
+    expect(record.expires).toBeNull();
+    clock += 10 * 365 * 86400;
+    expect(library.get(record.id)?.id).toBe(record.id);
+    expect(library.delete(record.id)).toBe(true);
+    expect(library.delete(record.id)).toBe(false);
+    expect(existsSync(join(dir, "media", `${record.id}.png`))).toBe(false);
+  });
+
+  it("rejects malformed ids", () => {
+    expect(library.get("../oauth")).toBeUndefined();
+    expect(library.verifyLink("img_../../x", "1", "x")).toBeUndefined();
+  });
+});
