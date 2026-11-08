@@ -8,8 +8,11 @@ import { log, setLogLevel } from "./log.js";
 import { Library } from "./media.js";
 import { OpenAIOAuthProvider } from "./oauth/provider.js";
 import { GrantStore } from "./oauth/store.js";
+import { OidcClient } from "./oidc.js";
 import { OpenAIClient } from "./openai.js";
 import { enabledTools } from "./policy.js";
+import { MediaService } from "./service.js";
+import { Users } from "./users.js";
 
 const PURGE_INTERVAL_MS = 3600_000;
 
@@ -27,7 +30,9 @@ function main(): void {
   const config = loadConfig(process.env);
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   const store = new GrantStore(join(config.dataDir, "oauth.db"));
-  const provider = new OpenAIOAuthProvider({ publicUrl: config.publicUrl, accessKey: config.accessKey, store });
+  const users = new Users(store.db);
+  const provider = new OpenAIOAuthProvider({ publicUrl: config.publicUrl, store, users });
+  const oidc = new OidcClient(config.oidc, config.publicUrl, store);
   const db = openMediaDb(join(config.dataDir, "media.db"));
   const library = new Library({
     db,
@@ -48,11 +53,13 @@ function main(): void {
   const timer = setInterval(purge, PURGE_INTERVAL_MS);
   timer.unref();
 
-  const app = createApp({ config, provider, tools: { config, openai, library, budget, allowed } });
+  const service = new MediaService({ config, openai, library, budget });
+  const app = createApp({ config, provider, users, oidc, service, allowed });
   const server = app.listen(config.port, config.host, () => {
     log("info", "listening", {
       port: config.port,
       publicUrl: config.publicUrl,
+      oidcIssuer: config.oidc.issuer,
       tools: [...allowed].sort(),
       imageModel: config.imageModels.default,
       dailyLimitUsd: config.dailyLimitUsd,

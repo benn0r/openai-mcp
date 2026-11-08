@@ -1,16 +1,17 @@
-// End-to-end check against a running container (with the fake OpenAI API): 401 challenge, discovery, the
-// complete OAuth flow (DCR, authorize, consent, PKCE token exchange, refresh rotation), the tool list, an image
-// generation, its signed link, a direct upload and the refusal of internal URLs.
-// Usage: BASE_URL=http://127.0.0.1:8080 ACCESS_KEY=... node scripts/e2e.mjs [--save-state FILE | --check-state FILE]
+// End-to-end check against a running container (with the fake OpenAI API and the mock OpenID provider): 401
+// challenge, discovery, the complete OAuth flow (DCR, authorize, sign-in, consent, PKCE token exchange, refresh
+// rotation), the tool list, an image generation, its signed link, a direct upload, the refusal of internal URLs,
+// and the web app: its page, its API and the shared library of MCP and web items.
+// Usage: BASE_URL=http://127.0.0.1:8080 node scripts/e2e.mjs [--save-state FILE | --check-state FILE]
 // --save-state stores a further access token and a media link; --check-state verifies both (after a restart).
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import { authorize, csrfOf, signIn } from "../tests/support/session.mjs";
 
 const base = process.env.BASE_URL ?? "http://127.0.0.1:8080";
-const key = process.env.ACCESS_KEY;
-assert.ok(key, "ACCESS_KEY is required");
 const callback = "https://claude.ai/api/mcp/auth_callback";
+const user = { name: "E2E Example", email: "e2e@example.com" };
 
 const EXPECTED_TOOLS = [
   "create_upload",
@@ -176,27 +177,13 @@ async function grant(clientName) {
   })) {
     authorizeUrl.searchParams.set(name, value);
   }
-  const auth = await fetch(authorizeUrl, { redirect: "manual" });
-  assert.equal(auth.status, 302);
-  const consent = new URL(auth.headers.get("location"));
-  const consentUrl = `${base}${consent.pathname}${consent.search}`;
-  const page = await fetch(consentUrl);
-  assert.equal(page.status, 200);
-  const html = await page.text();
+  const params = Object.fromEntries(authorizeUrl.searchParams);
+  const denied = await authorize(base, user, params, "deny");
+  assert.equal(new URL(denied.location).searchParams.get("error"), "access_denied");
+  const { html, location } = await authorize(base, user, params, "allow");
   assert.ok(html.includes(clientName));
-  const csrf = /name="csrf" value="([^"]+)"/.exec(html)[1];
-  const cookie = page.headers.get("set-cookie").split(";")[0];
-  const submit = (form) =>
-    fetch(consentUrl, {
-      method: "POST",
-      redirect: "manual",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie, Origin: as.issuer },
-      body: new URLSearchParams(form),
-    });
-  assert.equal((await submit({ csrf, decision: "allow", key: "wrong-key" })).status, 401);
-  const approved = await submit({ csrf, decision: "allow", key });
-  assert.equal(approved.status, 303);
-  const redirect = new URL(approved.headers.get("location"));
+  assert.ok(html.includes(user.name));
+  const redirect = new URL(location);
   assert.equal(`${redirect.origin}${redirect.pathname}`, callback);
   assert.equal(redirect.searchParams.get("state"), "e2e-state");
   const code = redirect.searchParams.get("code");
@@ -234,7 +221,32 @@ assert.notEqual(rotated.refresh_token, tokens.refresh_token);
 step("refresh token rotation");
 
 await checkTools(rotated.access_token, "OAuth token");
-await checkTools(key, "static access key");
+
+// The web app: its page, the API, and MCP and web items side by side in the user's library.
+const appPage = await fetch(`${base}/app/library`, { headers: { Accept: "text/html" } });
+assert.equal(appPage.status, 200);
+assert.match(await appPage.text(), /<div id="root">/);
+assert.match(appPage.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+const { jar } = await signIn(base, user);
+const api = (path, init = {}) =>
+  fetch(`${base}/api${path}`, { ...init, headers: { Cookie: jar.header(), ...init.headers } });
+const csrf = await csrfOf(base, jar);
+const made = await api("/images/generate", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+  body: JSON.stringify({ prompt: "e2e-secret-prompt from the web", quality: "low" }),
+});
+assert.equal(made.status, 201);
+const library = (await (await api("/media?kind=image")).json()).items;
+assert.ok(library.some((item) => item.channel === "web"));
+const fromMcp = library.find((item) => item.id === lastImage.id);
+assert.ok(fromMcp, "MCP image missing from the web library");
+assert.equal(fromMcp.channel, "mcp");
+assert.equal(fromMcp.client, "E2E client");
+assert.ok(fromMcp.usage && fromMcp.duration_ms !== null);
+const connections = (await (await api("/connections")).json()).connections;
+assert.ok(connections.some((connection) => connection.clientName === "E2E client"));
+step("web app: page, sign-in, API and shared library");
 
 const replay = await token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token });
 assert.equal(replay.status, 400);

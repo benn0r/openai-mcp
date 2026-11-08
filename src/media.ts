@@ -1,6 +1,8 @@
 /**
- * The media library: generated and input images and generated speech, stored as files in /data/media with
- * metadata in SQLite. Files are served only through signed, expiring links (HMAC with a key kept in /data).
+ * The media library: generated, edited and input images, generated speech, input audio and transcripts, stored
+ * as files in /data/media with metadata in SQLite. Every item belongs to a user and records how it was made
+ * (tool, MCP or web, client, model, prompt, parameters, token usage, cost and duration). Files are served only
+ * through signed, expiring links (HMAC with a key kept in /data).
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { closeSync, chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,11 +10,15 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { safeEqual } from "./oauth/provider.js";
 
-export type MediaKind = "image" | "audio";
-export type MediaSource = "generated" | "edited" | "input" | "speech";
+export type MediaKind = "image" | "audio" | "text";
+export type MediaSource = "generated" | "edited" | "input" | "speech" | "transcript";
+/** How an item was made: through an MCP client or the web app. */
+export type Channel = "mcp" | "web";
 
 export interface MediaRecord {
   id: string;
+  /** Owner; null only for items from before users existed, until the legacy owner claims them. */
+  userId: string | null;
   kind: MediaKind;
   mime: string;
   bytes: number;
@@ -24,10 +30,19 @@ export interface MediaRecord {
   usd: number | null;
   created: number;
   expires: number | null;
+  channel: Channel | null;
+  /** MCP client name (e.g. Claude) for MCP items. */
+  client: string | null;
+  tool: string | null;
+  /** Tokens, seconds or characters as reported by OpenAI (or counted for speech). */
+  usage: Record<string, unknown> | null;
+  /** Time the OpenAI call took. */
+  durationMs: number | null;
 }
 
 interface Row {
   id: string;
+  user_id: string | null;
   kind: string;
   mime: string;
   bytes: number;
@@ -39,6 +54,11 @@ interface Row {
   usd: number | null;
   created: number;
   expires: number | null;
+  channel: string | null;
+  client: string | null;
+  tool: string | null;
+  usage: string | null;
+  duration_ms: number | null;
 }
 
 export const EXTENSIONS: Record<string, string> = {
@@ -54,6 +74,10 @@ export const EXTENSIONS: Record<string, string> = {
   "audio/mp4": "m4a",
   "audio/webm": "webm",
   "video/mp4": "mp4",
+  "text/plain": "txt",
+  "text/vtt": "vtt",
+  "application/x-subrip": "srt",
+  "application/json": "json",
 };
 
 /** Image type from magic bytes; only the formats the OpenAI image endpoints accept. */
@@ -82,7 +106,8 @@ export function sniffAudio(data: Buffer): string | undefined {
   return undefined;
 }
 
-const ID_PATTERN = /^(img|aud)_[A-Za-z0-9_-]{16}$/;
+const ID_PATTERN = /^(img|aud|txt)_[A-Za-z0-9_-]{16}$/;
+const PREFIXES: Record<MediaKind, string> = { image: "img", audio: "aud", text: "txt" };
 const UPLOAD_PATTERN = /^upl_[A-Za-z0-9_-]{16}$/;
 
 export function isMediaId(value: string): boolean {
@@ -92,6 +117,7 @@ export function isMediaId(value: string): boolean {
 function fromRow(row: Row): MediaRecord {
   return {
     id: row.id,
+    userId: row.user_id,
     kind: row.kind as MediaKind,
     mime: row.mime,
     bytes: Number(row.bytes),
@@ -103,7 +129,31 @@ function fromRow(row: Row): MediaRecord {
     usd: row.usd,
     created: Number(row.created),
     expires: row.expires === null ? null : Number(row.expires),
+    channel: (row.channel as Channel | null) ?? null,
+    client: row.client ?? null,
+    tool: row.tool ?? null,
+    usage: row.usage ? (JSON.parse(row.usage) as Record<string, unknown>) : null,
+    durationMs: row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
   };
+}
+
+/** Columns added after the first release; existing databases are upgraded in place. */
+const ADDED_COLUMNS: [string, string][] = [
+  ["user_id", "TEXT"],
+  ["channel", "TEXT"],
+  ["client", "TEXT"],
+  ["tool", "TEXT"],
+  ["usage", "TEXT"],
+  ["duration_ms", "INTEGER"],
+];
+
+export interface ListOptions {
+  userId: string;
+  kind?: MediaKind;
+  channel?: Channel;
+  limit: number;
+  before?: string;
+  query?: string;
 }
 
 export interface LibraryOptions {
@@ -118,6 +168,7 @@ export interface LibraryOptions {
 }
 
 export interface AddOptions {
+  userId: string;
   kind: MediaKind;
   mime: string;
   data: Buffer;
@@ -127,6 +178,11 @@ export interface AddOptions {
   params?: Record<string, unknown>;
   parents?: string[];
   usd?: number;
+  channel?: Channel;
+  client?: string;
+  tool?: string;
+  usage?: Record<string, unknown>;
+  durationMs?: number;
 }
 
 export class Library {
@@ -152,8 +208,19 @@ export class Library {
         "bytes INTEGER NOT NULL, source TEXT NOT NULL, model TEXT, prompt TEXT, params TEXT NOT NULL, " +
         "parents TEXT NOT NULL, usd REAL, created REAL NOT NULL, expires REAL)",
     );
+    const columns = new Set(
+      (this.db.prepare("PRAGMA table_info(media)").all() as { name: string }[]).map((column) => column.name),
+    );
+    for (const [name, type] of ADDED_COLUMNS) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE media ADD COLUMN ${name} ${type}`);
+    }
     this.db.exec("CREATE INDEX IF NOT EXISTS media_created ON media(created)");
-    this.db.exec("CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, expires REAL NOT NULL)");
+    this.db.exec("CREATE INDEX IF NOT EXISTS media_user ON media(user_id, created)");
+    this.db.exec("CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, expires REAL NOT NULL, user_id TEXT)");
+    const uploadColumns = (this.db.prepare("PRAGMA table_info(uploads)").all() as { name: string }[]).map(
+      (column) => column.name,
+    );
+    if (!uploadColumns.includes("user_id")) this.db.exec("ALTER TABLE uploads ADD COLUMN user_id TEXT");
   }
 
   /** The link signing key, created owner-only on first start. Deleting it invalidates every link. */
@@ -173,11 +240,11 @@ export class Library {
   }
 
   add(options: AddOptions): MediaRecord {
-    const prefix = options.kind === "image" ? "img" : "aud";
-    const id = `${prefix}_${randomBytes(12).toString("base64url")}`;
+    const id = `${PREFIXES[options.kind]}_${randomBytes(12).toString("base64url")}`;
     const created = this.now();
     const record: MediaRecord = {
       id,
+      userId: options.userId,
       kind: options.kind,
       mime: options.mime,
       bytes: options.data.length,
@@ -189,15 +256,21 @@ export class Library {
       usd: options.usd ?? null,
       created,
       expires: this.retentionSeconds > 0 ? created + this.retentionSeconds : null,
+      channel: options.channel ?? null,
+      client: options.client ?? null,
+      tool: options.tool ?? null,
+      usage: options.usage ?? null,
+      durationMs: options.durationMs === undefined ? null : Math.round(options.durationMs),
     };
     writeFileSync(this.file(record), options.data, { mode: 0o600 });
     this.db
       .prepare(
-        "INSERT INTO media (id, kind, mime, bytes, source, model, prompt, params, parents, usd, created, expires) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO media (id, user_id, kind, mime, bytes, source, model, prompt, params, parents, usd, created, " +
+          "expires, channel, client, tool, usage, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         record.id,
+        record.userId,
         record.kind,
         record.mime,
         record.bytes,
@@ -209,16 +282,39 @@ export class Library {
         record.usd,
         record.created,
         record.expires,
+        record.channel,
+        record.client,
+        record.tool,
+        record.usage === null ? null : JSON.stringify(record.usage),
+        record.durationMs,
       );
     return record;
   }
 
-  get(id: string): MediaRecord | undefined {
+  /** An unexpired item; with userId, only when it belongs to that user. */
+  get(id: string, userId?: string): MediaRecord | undefined {
     if (!isMediaId(id)) return undefined;
     const row = this.db
       .prepare("SELECT * FROM media WHERE id = ? AND (expires IS NULL OR expires > ?)")
       .get(id, this.now()) as Row | undefined;
-    return row ? fromRow(row) : undefined;
+    if (!row || (userId !== undefined && row.user_id !== userId)) return undefined;
+    return fromRow(row);
+  }
+
+  /** The user's items made from this one (edits, transcripts). */
+  children(id: string, userId: string): MediaRecord[] {
+    if (!isMediaId(id)) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM media WHERE user_id = ? AND parents LIKE ? AND (expires IS NULL OR expires > ?) ORDER BY created",
+      )
+      .all(userId, `%"${id}"%`, this.now()) as unknown as Row[];
+    return rows.map(fromRow);
+  }
+
+  /** Gives items from before users existed to the legacy owner; returns how many were claimed. */
+  claimUnowned(userId: string): number {
+    return Number(this.db.prepare("UPDATE media SET user_id = ? WHERE user_id IS NULL").run(userId).changes);
   }
 
   read(record: MediaRecord): Buffer {
@@ -226,15 +322,19 @@ export class Library {
   }
 
   /** Newest first; `before` is the id of the last item of the previous page. */
-  list(options: { kind?: MediaKind; limit: number; before?: string; query?: string }): MediaRecord[] {
-    const clauses = ["(expires IS NULL OR expires > ?)"];
-    const params: (string | number)[] = [this.now()];
+  list(options: ListOptions): MediaRecord[] {
+    const clauses = ["user_id = ?", "(expires IS NULL OR expires > ?)"];
+    const params: (string | number)[] = [options.userId, this.now()];
     if (options.kind) {
       clauses.push("kind = ?");
       params.push(options.kind);
     }
+    if (options.channel) {
+      clauses.push("channel = ?");
+      params.push(options.channel);
+    }
     if (options.before) {
-      const cursor = this.get(options.before);
+      const cursor = this.get(options.before, options.userId);
       if (cursor) {
         clauses.push("(created < ? OR (created = ? AND id < ?))");
         params.push(cursor.created, cursor.created, cursor.id);
@@ -251,8 +351,8 @@ export class Library {
     return rows.map(fromRow);
   }
 
-  delete(id: string): boolean {
-    const record = this.get(id);
+  delete(id: string, userId: string): boolean {
+    const record = this.get(id, userId);
     if (!record) return false;
     this.db.prepare("DELETE FROM media WHERE id = ?").run(id);
     rmSync(this.file(record), { force: true });
@@ -282,10 +382,10 @@ export class Library {
    * A signed, single-use upload URL valid for ttlSeconds. The client sends the file there directly (PUT or POST,
    * raw body), so the file never has to pass through the assistant as base64.
    */
-  uploadTicket(ttlSeconds: number): { id: string; url: string; expires: number } {
+  uploadTicket(userId: string, ttlSeconds: number): { id: string; url: string; expires: number } {
     const id = `upl_${randomBytes(12).toString("base64url")}`;
     const expires = Math.floor(this.now() + ttlSeconds);
-    this.db.prepare("INSERT INTO uploads (id, expires) VALUES (?, ?)").run(id, expires);
+    this.db.prepare("INSERT INTO uploads (id, expires, user_id) VALUES (?, ?, ?)").run(id, expires, userId);
     const url = `${this.publicUrl}/upload/${id}?exp=${expires}&sig=${this.signature(id, expires, "upload")}`;
     return { id, url, expires };
   }
@@ -299,11 +399,12 @@ export class Library {
     return this.db.prepare("SELECT 1 FROM uploads WHERE id = ? AND expires > ?").get(id, this.now()) !== undefined;
   }
 
-  /** Uses up an upload ticket; false when it was already used or has expired. */
-  consumeUpload(id: string): boolean {
-    return (
-      Number(this.db.prepare("DELETE FROM uploads WHERE id = ? AND expires > ?").run(id, this.now()).changes) === 1
-    );
+  /** Uses up an upload ticket and returns the user it was issued to; undefined when used, expired or ownerless. */
+  consumeUpload(id: string): string | undefined {
+    const row = this.db.prepare("SELECT user_id FROM uploads WHERE id = ? AND expires > ?").get(id, this.now()) as
+      { user_id: string | null } | undefined;
+    const deleted = this.db.prepare("DELETE FROM uploads WHERE id = ? AND expires > ?").run(id, this.now()).changes;
+    return Number(deleted) === 1 && row?.user_id ? row.user_id : undefined;
   }
 
   /** A signed download link valid for linkTtlSeconds (never beyond the item's own expiry). */
@@ -333,7 +434,7 @@ export class Library {
       return undefined;
     }
     if (url.origin !== this.publicUrl) return undefined;
-    const match = /^\/media\/((?:img|aud)_[A-Za-z0-9_-]{16})(?:\.[a-z0-9]+)?$/.exec(url.pathname);
+    const match = /^\/media\/((?:img|aud|txt)_[A-Za-z0-9_-]{16})(?:\.[a-z0-9]+)?$/.exec(url.pathname);
     return match?.[1];
   }
 }

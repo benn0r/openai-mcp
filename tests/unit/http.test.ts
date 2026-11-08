@@ -12,11 +12,17 @@ import { allowedHostnames, createApp, hostAllowed, hostnameOf, originAllowed } f
 import { Library } from "../../src/media.js";
 import { OpenAIOAuthProvider } from "../../src/oauth/provider.js";
 import { GrantStore } from "../../src/oauth/store.js";
+import { OidcClient } from "../../src/oidc.js";
 import { OpenAIClient } from "../../src/openai.js";
 import { enabledTools } from "../../src/policy.js";
+import { MediaService } from "../../src/service.js";
+import { Users } from "../../src/users.js";
 import { PNG_B64, startFakeOpenAI, type FakeOpenAI } from "../support/fake-openai.mjs";
+import { CLIENT_ID, CLIENT_SECRET, startMockOidc, type MockOidc } from "../support/mock-oidc.mjs";
+import { Jar, authorize, csrfOf, signIn, type TestUser } from "../support/session.mjs";
 
-const KEY = "unit-test-access-key-0123456789abcdef";
+const ALEX: TestUser = { name: "Alex Example", email: "alex@example.com" };
+const BEA: TestUser = { name: "Bea Example", email: "bea@example.com" };
 const body = (res: Response): Promise<any> => res.json();
 const CALLBACK = "https://claude.ai/api/mcp/auth_callback";
 
@@ -56,9 +62,14 @@ describe("HTTP application", () => {
   let files: HttpServer;
   let filesPort = 0;
   let budget: Budget;
+  let oidcMock: MockOidc;
+  let library: Library;
+  /** Alex's MCP access token (client "Claude"). */
+  let KEY = "";
 
   beforeAll(async () => {
     fake = await startFakeOpenAI();
+    oidcMock = await startMockOidc();
     // Serves input files; reachable only through the test lookup below, like a public host.
     files = await new Promise<HttpServer>((resolve) => {
       const server = createServer((req, res) => {
@@ -79,16 +90,24 @@ describe("HTTP application", () => {
     };
 
     const dir = mkdtempSync(join(tmpdir(), "openai-mcp-http-"));
+    // Listen first, so that PUBLIC_URL (and the OpenID redirect URI) carries the real port.
+    http = createServer();
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
     const config = loadConfig({
-      PUBLIC_URL: "http://127.0.0.1",
-      MCP_ACCESS_KEY: KEY,
+      PUBLIC_URL: base,
+      OIDC_ISSUER: oidcMock.issuer,
+      OIDC_CLIENT_ID: CLIENT_ID,
+      OIDC_CLIENT_SECRET: CLIENT_SECRET,
+      LEGACY_OWNER_EMAIL: "alex@example.com",
+      WEB_ROOT: join(dir, "no-web-build"),
       OPENAI_API_KEY: "sk-test-not-real",
       OPENAI_BASE_URL: fake.url,
       OPENAI_MCP_DAILY_LIMIT_USD: "1",
     });
     const db = new DatabaseSync(":memory:");
     budget = new Budget(db, { dailyUsd: config.dailyLimitUsd, monthlyUsd: config.monthlyLimitUsd });
-    const library = new Library({
+    library = new Library({
       db,
       dir: join(dir, "media"),
       keyPath: join(dir, "link.key"),
@@ -96,32 +115,80 @@ describe("HTTP application", () => {
       retentionDays: 30,
       linkTtlSeconds: 3600,
     });
-    http = await new Promise<HttpServer>((resolve) => {
-      const server = createApp({
-        config,
-        provider: new OpenAIOAuthProvider({
-          publicUrl: config.publicUrl,
-          accessKey: KEY,
-          store: new GrantStore(":memory:"),
-        }),
-        tools: {
-          config,
-          openai: new OpenAIClient(config.openai),
-          library,
-          budget,
-          allowed: enabledTools({ OPENAI_MCP_ENABLE_DELETE_MEDIA: "true" }),
-          fetchLookup: testLookup,
-        },
-      }).listen(0, "127.0.0.1", () => resolve(server));
+    const store = new GrantStore(":memory:");
+    const users = new Users(store.db);
+    // Media from before users existed; the legacy owner (alex@example.com) claims it on first sign-in.
+    library.add({
+      userId: null as unknown as string,
+      kind: "image",
+      mime: "image/png",
+      data: Buffer.from(PNG_B64, "base64"),
+      source: "generated",
+      prompt: "legacy fox",
     });
-    base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+    const app = createApp({
+      config,
+      provider: new OpenAIOAuthProvider({ publicUrl: config.publicUrl, store, users }),
+      users,
+      oidc: new OidcClient(config.oidc, config.publicUrl, store),
+      service: new MediaService({
+        config,
+        openai: new OpenAIClient(config.openai),
+        library,
+        budget,
+        fetchLookup: testLookup,
+      }),
+      allowed: enabledTools({ OPENAI_MCP_ENABLE_DELETE_MEDIA: "true" }),
+    });
+    http.on("request", app);
+    KEY = await mcpToken(ALEX, "Claude");
   });
 
   afterAll(async () => {
     http.close();
     files.close();
     await fake.close();
+    await oidcMock.close();
   });
+
+  /** Registers a client and runs the OAuth flow with sign-in and consent as the user; returns tokens. */
+  async function oauth(user: TestUser, clientName: string, jar?: Jar) {
+    const reg = await fetch(`${base}/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [CALLBACK], client_name: clientName, token_endpoint_auth_method: "none" }),
+    });
+    const client = await body(reg);
+    const verifier = "v".repeat(50);
+    const flow = await authorize(
+      base,
+      user,
+      {
+        response_type: "code",
+        client_id: client.client_id,
+        redirect_uri: CALLBACK,
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        code_challenge_method: "S256",
+        state: "s",
+      },
+      "allow",
+      jar,
+    );
+    const code = new URL(flow.location!).searchParams.get("code")!;
+    const issued = await fetch(`${base}/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        redirect_uri: CALLBACK,
+      }),
+    });
+    return { ...(await body(issued)), jar: flow.jar } as { access_token: string; refresh_token: string; jar: Jar };
+  }
+  const mcpToken = async (user: TestUser, clientName: string) => (await oauth(user, clientName)).access_token;
 
   const rpc = (token: string, method: string, params: unknown = {}, headers: Record<string, string> = {}) =>
     fetch(`${base}/mcp`, {
@@ -134,11 +201,11 @@ describe("HTTP application", () => {
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
-  const call = async (name: string, args: Record<string, unknown>) =>
-    (await body(await rpc(KEY, "tools/call", { name, arguments: args }))).result;
+  const call = async (name: string, args: Record<string, unknown>, token = KEY) =>
+    (await body(await rpc(token, "tools/call", { name, arguments: args }))).result;
   const summary = (result: any) => JSON.parse(result.content[0].text);
-  // Links point at PUBLIC_URL (no port); fetch them from the test server instead.
-  const local = (url: string) => base + new URL(url).pathname + new URL(url).search;
+  // Links point at PUBLIC_URL, which is the test server.
+  const local = (url: string) => url;
 
   it("serves health without authentication", async () => {
     const res = await fetch(`${base}/health`);
@@ -150,7 +217,7 @@ describe("HTTP application", () => {
     const res = await rpc("", "tools/list");
     expect(res.status).toBe(401);
     expect(res.headers.get("www-authenticate")).toContain(
-      'resource_metadata="http://127.0.0.1/.well-known/oauth-protected-resource/mcp"',
+      `resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`,
     );
   });
 
@@ -172,14 +239,14 @@ describe("HTTP application", () => {
   it("publishes discovery metadata", async () => {
     const as = await body(await fetch(`${base}/.well-known/oauth-authorization-server`));
     expect(as).toMatchObject({
-      issuer: "http://127.0.0.1",
+      issuer: base,
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
       scopes_supported: ["openai"],
     });
     for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
       const prm = await body(await fetch(base + path));
-      expect(prm).toMatchObject({ resource: "http://127.0.0.1/mcp", authorization_servers: ["http://127.0.0.1"] });
+      expect(prm).toMatchObject({ resource: `${base}/mcp`, authorization_servers: [base] });
     }
   });
 
@@ -387,7 +454,7 @@ describe("HTTP application", () => {
     expect((await fetch(local(image.url))).status).toBe(404);
   });
 
-  it("completes the OAuth flow with consent, PKCE and refresh", async () => {
+  it("completes the OAuth flow with PocketID sign-in, consent, PKCE and refresh", async () => {
     const reg = await fetch(`${base}/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -398,7 +465,7 @@ describe("HTTP application", () => {
 
     const verifier = "x".repeat(50);
     const challenge = createHash("sha256").update(verifier).digest("base64url");
-    const authorize = new URL(`${base}/authorize`);
+    const authorizeUrl = new URL(`${base}/authorize`);
     for (const [k, v] of Object.entries({
       response_type: "code",
       client_id: client.client_id,
@@ -406,36 +473,42 @@ describe("HTTP application", () => {
       code_challenge: challenge,
       code_challenge_method: "S256",
       state: "abc",
-      resource: "http://127.0.0.1/mcp",
+      resource: `${base}/mcp`,
     })) {
-      authorize.searchParams.set(k, v);
+      authorizeUrl.searchParams.set(k, v);
     }
-    const auth = await fetch(authorize, { redirect: "manual" });
+    const auth = await fetch(authorizeUrl, { redirect: "manual" });
     expect(auth.status).toBe(302);
-    const consentUrl = new URL(auth.headers.get("location")!);
-    const consentPath = `${base}${consentUrl.pathname}${consentUrl.search}`;
+    const consentPath = auth.headers.get("location")!;
+    expect(new URL(consentPath).pathname).toBe("/app/oauth/consent");
 
-    const page = await fetch(consentPath);
-    expect(page.status).toBe(200);
+    // Signed out, the consent page sends the browser to sign in first.
+    const signedOut = await fetch(consentPath, { redirect: "manual" });
+    expect(signedOut.status).toBe(303);
+    expect(signedOut.headers.get("location")).toMatch(/^\/app\/login\?returnTo=/);
+
+    const { jar, res: page, url } = await signIn(base, ALEX, consentPath);
+    expect(url.href).toBe(consentPath);
     expect(page.headers.get("content-security-policy")).toContain("form-action 'self' https://claude.ai");
+    expect(page.headers.get("referrer-policy")).toBe("same-origin");
     const html = await page.text();
     expect(html).toContain("Claude");
-    const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1];
-    const cookie = page.headers.get("set-cookie")!.split(";")[0];
+    expect(html).toContain("Alex Example");
+    expect(html).not.toMatch(/access key/i);
+    const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1]!;
 
-    const post = (form: Record<string, string>, headers: Record<string, string> = {}) =>
+    const post = (form: Record<string, string>, headers: Record<string, string> = {}, cookie = jar.header()) =>
       fetch(consentPath, {
         method: "POST",
         redirect: "manual",
         headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie, ...headers },
         body: new URLSearchParams(form),
       });
-    expect((await post({ csrf: "forged", decision: "allow", key: KEY })).status).toBe(403);
-    expect((await post({ csrf, decision: "allow", key: KEY }, { Origin: "https://evil.example" })).status).toBe(403);
-    expect(page.headers.get("referrer-policy")).toBe("same-origin");
-    expect((await post({ csrf: "forged", decision: "allow", key: KEY }, { Origin: "null" })).status).toBe(403);
-    expect((await post({ csrf, decision: "allow", key: "wrong" }, { Origin: "null" })).status).toBe(401);
-    const approved = await post({ csrf, decision: "allow", key: KEY }, { Origin: "http://127.0.0.1" });
+    expect((await post({ csrf: "forged", decision: "allow" })).status).toBe(403);
+    expect((await post({ csrf, decision: "allow" }, { Origin: "https://evil.example" })).status).toBe(403);
+    // Without the session cookie the form is refused, even with the right token.
+    expect((await post({ csrf, decision: "allow" }, { Origin: "null" }, "")).status).toBe(403);
+    const approved = await post({ csrf, decision: "allow" }, { Origin: base });
     expect(approved.status).toBe(303);
     const callback = new URL(approved.headers.get("location")!);
     expect(callback.origin + callback.pathname).toBe(CALLBACK);
@@ -459,7 +532,7 @@ describe("HTTP application", () => {
       code: callback.searchParams.get("code")!,
       code_verifier: verifier,
       redirect_uri: CALLBACK,
-      resource: "http://127.0.0.1/mcp",
+      resource: `${base}/mcp`,
     });
     expect(issued.status).toBe(200);
     const tokens = await body(issued);
@@ -472,5 +545,173 @@ describe("HTTP application", () => {
     const replay = await token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token });
     expect(replay.status).toBe(400);
     expect((await rpc(refreshed.access_token, "tools/list")).status).toBe(401);
+  });
+
+  it("refuses the removed static access key", async () => {
+    expect((await rpc("unit-test-access-key-0123456789abcdef", "tools/list")).status).toBe(401);
+  });
+
+  describe("web app", () => {
+    const api = (jar: Jar, path: string, init: RequestInit = {}) =>
+      fetch(`${base}/api${path}`, { ...init, headers: { Cookie: jar.header(), ...(init.headers ?? {}) } });
+    const send = async (jar: Jar, method: string, path: string, json?: unknown, extra: Record<string, string> = {}) =>
+      api(jar, path, {
+        method,
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": await csrfOf(base, jar), ...extra },
+        body: json === undefined ? undefined : JSON.stringify(json),
+      });
+
+    it("requires a session and serves the sign-in pages", async () => {
+      expect((await fetch(`${base}/api/me`)).status).toBe(401);
+      const root = await fetch(`${base}/`, { redirect: "manual" });
+      expect(root.headers.get("location")).toBe("/app/");
+      const login = await fetch(`${base}/app/login`, { redirect: "manual" });
+      expect(login.status).toBe(303);
+      expect(login.headers.get("location")).toContain(`${oidcMock.issuer}/authorize`);
+      const { jar } = await signIn(base, ALEX);
+      const me = await body(await api(jar, "/me"));
+      expect(me.user).toMatchObject({ name: "Alex Example", email: "alex@example.com" });
+      expect(me.features).toContain("generate_image");
+      expect(me.options.imageModels.default).toBe("gpt-image-2");
+    });
+
+    it("gives media from before sign-in to the legacy owner", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const items = (await body(await api(jar, "/media?query=legacy"))).items;
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({ prompt: "legacy fox", channel: null });
+    });
+
+    it("needs the CSRF token and a same-origin Origin for changes", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const noToken = await api(jar, "/images/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "x" }),
+      });
+      expect(noToken.status).toBe(403);
+      const foreign = await send(jar, "POST", "/images/generate", { prompt: "x" }, { Origin: "https://evil.example" });
+      expect(foreign.status).toBe(403);
+    });
+
+    it("records web and MCP items with the same metadata in one library", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const web = await send(jar, "POST", "/images/generate", { prompt: "web fox", quality: "low" });
+      expect(web.status).toBe(201);
+      const webImage = (await body(web)).images[0];
+      expect(webImage).toMatchObject({ channel: "web", client: null, tool: "generate_image", model: "gpt-image-2" });
+      expect(webImage.usage.output_tokens).toBeGreaterThan(0);
+      expect(webImage.duration_ms).toBeGreaterThanOrEqual(0);
+      expect(webImage.cost_usd).toBeGreaterThan(0);
+      expect(webImage.params).toMatchObject({ size: "1024x1024", quality: "low", format: "png", n: 1 });
+
+      const mcpImage = summary(await call("generate_image", { prompt: "mcp fox", quality: "low" })).images[0];
+      expect(mcpImage).toMatchObject({ channel: "mcp", client: "Claude", tool: "generate_image" });
+
+      const all = (await body(await api(jar, "/media?kind=image"))).items.map((item: { id: string }) => item.id);
+      expect(all).toEqual(expect.arrayContaining([webImage.id, mcpImage.id]));
+      const onlyMcp = (await body(await api(jar, "/media?channel=mcp"))).items;
+      expect(onlyMcp.every((item: { channel: string }) => item.channel === "mcp")).toBe(true);
+      expect(onlyMcp.map((item: { id: string }) => item.id)).toContain(mcpImage.id);
+
+      // MCP sees the web item too, and can edit it.
+      const listed = summary(await call("list_media", { query: "web fox" }));
+      expect(listed.items.map((item: { id: string }) => item.id)).toContain(webImage.id);
+      const edited = await send(jar, "POST", "/images/edit", { prompt: "hat", images: [{ media_id: mcpImage.id }] });
+      expect(edited.status).toBe(201);
+      const editedImage = (await body(edited)).images[0];
+      const detail = await body(await api(jar, `/media/${editedImage.id}`));
+      expect(detail.parents.map((item: { id: string }) => item.id)).toEqual([mcpImage.id]);
+      const parent = await body(await api(jar, `/media/${mcpImage.id}`));
+      expect(parent.children.map((item: { id: string }) => item.id)).toContain(editedImage.id);
+    });
+
+    it("uploads, speaks and transcribes from the web", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const uploaded = await api(jar, "/uploads", {
+        method: "POST",
+        headers: { "Content-Type": "audio/mpeg", "X-CSRF-Token": await csrfOf(base, jar) },
+        body: Buffer.from("ID3\x04\0\0\0\0\0\0fake", "latin1"),
+      });
+      expect(uploaded.status).toBe(201);
+      const audio = (await body(uploaded)).item;
+      expect(audio).toMatchObject({ kind: "audio", mime: "audio/mpeg", source: "input", channel: "web" });
+      const transcribed = await send(jar, "POST", "/transcriptions", { audio: { media_id: audio.id }, language: "de" });
+      expect(transcribed.status).toBe(201);
+      const result = await body(transcribed);
+      expect(result.text).toMatch(/fake transcription/);
+      expect(result.transcript).toMatchObject({ kind: "text", tool: "transcribe_audio", parents: [audio.id] });
+      const detail = await body(await api(jar, `/media/${result.transcript.id}`));
+      expect(detail.text).toMatch(/fake transcription/);
+
+      const speech = await send(jar, "POST", "/speech", { text: "Hello", voice: "nova" });
+      expect(speech.status).toBe(201);
+      expect((await body(speech)).audio).toMatchObject({ kind: "audio", source: "speech", usage: { characters: 5 } });
+
+      const rejected = await api(jar, "/uploads", {
+        method: "POST",
+        headers: { "X-CSRF-Token": await csrfOf(base, jar) },
+        body: "<html>",
+      });
+      expect(rejected.status).toBe(400);
+    });
+
+    it("keeps each user's library private", async () => {
+      const alex = (await signIn(base, ALEX)).jar;
+      const bea = (await signIn(base, BEA)).jar;
+      const mine = (await body(await send(alex, "POST", "/images/generate", { prompt: "private fox" }))).images[0];
+      expect((await api(bea, `/media/${mine.id}`)).status).toBe(404);
+      expect((await send(bea, "DELETE", `/media/${mine.id}`)).status).toBe(404);
+      expect((await body(await api(bea, "/media"))).items.map((item: { id: string }) => item.id)).not.toContain(
+        mine.id,
+      );
+      const beaEdit = await send(bea, "POST", "/images/edit", { prompt: "x", images: [{ media_id: mine.id }] });
+      expect(beaEdit.status).toBe(400);
+
+      const beaToken = await mcpToken(BEA, "Claude Code");
+      expect((await call("get_media", { id: mine.id }, beaToken)).isError).toBe(true);
+      const viaMcp = await call("edit_image", { prompt: "x", images: [{ media_id: mine.id }] }, beaToken);
+      expect(viaMcp.content[0].text).toMatch(/does not exist/);
+      // A signed link still works for anyone holding it, as before.
+      expect((await fetch(mine.url)).status).toBe(200);
+    });
+
+    it("shows usage per user and the shared limits", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const usage = await body(await api(jar, "/usage"));
+      expect(usage.dailyLimitUsd).toBe(1);
+      expect(usage.mine.monthUsd).toBeGreaterThan(0);
+      const me = usage.byUser.find((row: { me: boolean }) => row.me);
+      expect(me).toMatchObject({ name: "Alex Example" });
+      const mcpUsage = summary(await call("get_usage", {}));
+      expect(mcpUsage.mine.monthUsd).toBeGreaterThan(0);
+      expect(mcpUsage.byUser).toBeUndefined();
+    });
+
+    it("lists and revokes MCP connections", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const token = await mcpToken(ALEX, "Revoke me");
+      expect((await rpc(token, "tools/list")).status).toBe(200);
+      const { connections } = await body(await api(jar, "/connections"));
+      const connection = connections.find((entry: { clientName: string }) => entry.clientName === "Revoke me");
+      expect(connection).toBeTruthy();
+      const bea = (await signIn(base, BEA)).jar;
+      expect((await send(bea, "DELETE", `/connections/${connection.id}`)).status).toBe(404);
+      expect((await send(jar, "DELETE", `/connections/${connection.id}`)).status).toBe(204);
+      expect((await rpc(token, "tools/list")).status).toBe(401);
+    });
+
+    it("signs out", async () => {
+      const { jar } = await signIn(base, ALEX);
+      const csrf = await csrfOf(base, jar);
+      const out = await fetch(`${base}/app/logout`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: jar.header(), Origin: base },
+        body: new URLSearchParams({ csrf }),
+      });
+      expect(out.status).toBe(303);
+      expect((await api(jar, "/me")).status).toBe(401);
+    });
   });
 });

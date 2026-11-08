@@ -31,6 +31,8 @@ jobs:
           npm run format:check
           node --check scripts/e2e.mjs
           node --check scripts/fake-openai.mjs
+          node --check scripts/mock-oidc.mjs
+          node --check scripts/browser-consent.mjs
           sh -n scripts/test-container.sh
           docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
       - uses: docker/setup-buildx-action@v3

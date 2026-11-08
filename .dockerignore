@@ -7,3 +7,6 @@
 !LICENSE
 !src
 !src/**
+!vite.config.ts
+!web
+!web/**

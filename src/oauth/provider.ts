@@ -1,7 +1,8 @@
 /**
- * OAuth 2.1 authorization server for a single owner. Public PKCE clients register dynamically; the owner
- * approves each connection on a consent page with MCP_ACCESS_KEY, which never leaves this server.
- * Access and refresh tokens are opaque; a replayed code or refresh token revokes the whole grant.
+ * OAuth 2.1 authorization server for the MCP endpoint. Public PKCE clients register dynamically; a user signed
+ * in through the OpenID provider approves each connection on the consent page. Access and refresh tokens are
+ * opaque and bound to that user; a replayed code or refresh token revokes the whole grant, and removing the
+ * grant (Connections in the web app) invalidates it on the next request.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Response } from "express";
@@ -21,6 +22,8 @@ import type {
   OAuthTokenRevocationRequest,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type { Users } from "../users.js";
+import { WEB_BASE } from "../web-paths.js";
 import { GrantStore } from "./store.js";
 
 export const SCOPE = "openai";
@@ -30,10 +33,7 @@ export const CODE_TTL = 120;
 export const PENDING_TTL = 600;
 export const CLIENT_TTL = 365 * 86400;
 export const MAX_CLIENTS = 1000;
-export const CONSENT_MAX_FAILURES = 10;
-export const CONSENT_WINDOW_SECONDS = 15 * 60;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const STATIC_CLIENT_ID = "static-access-key";
 
 export function newSecret(): string {
   return randomBytes(32).toString("base64url");
@@ -56,6 +56,20 @@ interface PendingPayload {
 
 interface CodePayload extends PendingPayload {
   resource: string;
+  userId: string;
+  clientName: string;
+}
+
+/** Who an access token acts for; attached to AuthInfo.extra. */
+export interface Principal {
+  userId: string;
+  clientName: string;
+}
+
+export function principalOf(auth: AuthInfo | undefined): Principal {
+  const extra = auth?.extra as Partial<Principal> | undefined;
+  if (!extra?.userId) throw new InvalidTokenError("Missing principal.");
+  return { userId: extra.userId, clientName: extra.clientName ?? "MCP client" };
 }
 
 interface TokenPayload {
@@ -74,8 +88,8 @@ export type ConsentResult = { kind: "redirect"; location: string } | { kind: "er
 
 export interface ProviderOptions {
   publicUrl: string;
-  accessKey: string;
   store: GrantStore;
+  users: Users;
   now?: () => number;
 }
 
@@ -95,16 +109,15 @@ export function validateRedirectUri(raw: string): boolean {
 export class OpenAIOAuthProvider implements OAuthServerProvider {
   readonly publicUrl: string;
   readonly resource: string;
-  private readonly accessKey: string;
   private readonly store: GrantStore;
+  private readonly users: Users;
   private readonly now: () => number;
-  private failures: number[] = [];
 
   constructor(options: ProviderOptions) {
     this.publicUrl = options.publicUrl.replace(/\/+$/, "");
     this.resource = this.publicUrl + "/mcp";
-    this.accessKey = options.accessKey;
     this.store = options.store;
+    this.users = options.users;
     this.now = options.now ?? (() => Date.now() / 1000);
   }
 
@@ -179,7 +192,7 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
       scopes: [SCOPE],
     };
     this.store.put("pending", pending, payload, PENDING_TTL);
-    res.redirect(302, `${this.publicUrl}/oauth/consent?request=${encodeURIComponent(pending)}`);
+    res.redirect(302, `${this.publicUrl}${WEB_BASE}/oauth/consent?request=${encodeURIComponent(pending)}`);
   }
 
   /** Data for the consent page, or undefined when the request expired. */
@@ -191,31 +204,22 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
     return { clientName: client.client_name || "MCP client", redirectUri: row.payload.redirectUri };
   }
 
-  consentLocked(): boolean {
-    const cutoff = this.now() - CONSENT_WINDOW_SECONDS;
-    this.failures = this.failures.filter((time) => time > cutoff);
-    return this.failures.length >= CONSENT_MAX_FAILURES;
-  }
-
-  /** Applies the owner's decision. CSRF and Origin checks happen in the HTTP layer. */
-  decideConsent(pending: string, decision: string, key: string): ConsentResult {
+  /** Applies a signed-in user's decision. Session, CSRF and Origin checks happen in the web layer. */
+  decideConsent(pending: string, decision: string, userId: string): ConsentResult {
+    const view = this.consentView(pending);
     const row = this.store.get<PendingPayload>("pending", pending);
-    if (!row || row.used) return { kind: "error", status: 400, message: "Authorization expired. Start again." };
+    if (!view || !row || row.used) {
+      return { kind: "error", status: 400, message: "Authorization expired. Start again." };
+    }
     const params = row.payload;
     if (decision !== "allow") {
       this.store.delete("pending", pending);
       return { kind: "redirect", location: this.callback(params, { error: "access_denied" }) };
     }
-    if (this.consentLocked()) {
-      return { kind: "error", status: 429, message: "Too many failed attempts. Try again later." };
-    }
-    if (!safeEqual(key, this.accessKey)) {
-      this.failures.push(this.now());
-      return { kind: "error", status: 401, message: "Invalid access key." };
-    }
+    if (!this.users.get(userId)) return { kind: "error", status: 403, message: "Unknown user." };
     this.store.delete("pending", pending);
     const code = newSecret();
-    const payload: CodePayload = { ...params, resource: this.resource };
+    const payload: CodePayload = { ...params, resource: this.resource, userId, clientName: view.clientName };
     this.store.put("code", code, payload, CODE_TTL, newSecret());
     return { kind: "redirect", location: this.callback(params, { code }) };
   }
@@ -242,10 +246,12 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
     resource?: URL,
   ): Promise<OAuthTokens> {
     if (!this.resourceMatches(resource)) throw new InvalidTargetError("Unknown resource.");
-    return this.redeem("code", code, client.client_id, (payload: CodePayload) => {
+    return this.redeem("code", code, client.client_id, (payload: CodePayload, family: string) => {
       if (redirectUri !== undefined && redirectUri !== payload.redirectUri) {
         return "redirect_uri does not match the authorization request.";
       }
+      if (!this.users.get(payload.userId)) return "The user no longer exists.";
+      this.users.recordGrant(family, payload.userId, payload.clientId, payload.clientName);
       return undefined;
     });
   }
@@ -258,7 +264,9 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
   ): Promise<OAuthTokens> {
     if (!this.resourceMatches(resource)) throw new InvalidTargetError("Unknown resource.");
     if (scopes && scopes.some((scope) => scope !== SCOPE)) throw new InvalidScopeError("Scope escalation.");
-    return this.redeem("refresh", refreshToken, client.client_id, () => undefined);
+    return this.redeem("refresh", refreshToken, client.client_id, (_payload, family) =>
+      this.users.grant(family) ? undefined : "This connection was revoked.",
+    );
   }
 
   /**
@@ -269,16 +277,17 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
     kind: "code" | "refresh",
     secret: string,
     clientId: string,
-    check: (payload: T) => string | undefined,
+    check: (payload: T, family: string) => string | undefined,
   ): OAuthTokens {
     const outcome = this.store.transaction(() => {
       const row = this.store.get<T>(kind, secret);
       if (!row || row.payload.clientId !== clientId || !row.family) return "Invalid grant.";
       if (row.used) {
-        this.store.revokeFamily(row.family);
+        // Already inside the redeem transaction: revoke without opening another one.
+        this.revokeGrantNow(row.family);
         return "Grant already used; all tokens of this grant were revoked.";
       }
-      const problem = check(row.payload);
+      const problem = check(row.payload, row.family);
       if (problem) return problem;
       this.store.markUsed(kind, secret);
       const access = newSecret();
@@ -306,23 +315,17 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    if (safeEqual(token, this.accessKey)) {
-      return {
-        token: "static",
-        clientId: STATIC_CLIENT_ID,
-        scopes: [SCOPE],
-        expiresAt: Math.floor(this.now() + ACCESS_TTL),
-        resource: new URL(this.resource),
-      };
-    }
     const row = this.store.get<TokenPayload>("access", token);
-    if (!row) throw new InvalidTokenError("Invalid or expired access token.");
+    const grant = row?.family ? this.users.grant(row.family) : undefined;
+    if (!row || !grant) throw new InvalidTokenError("Invalid or expired access token.");
+    const principal: Principal = { userId: grant.userId, clientName: grant.clientName };
     return {
       token,
       clientId: row.payload.clientId,
       scopes: row.payload.scopes,
       expiresAt: row.payload.expiresAt,
       resource: new URL(row.payload.resource),
+      extra: { ...principal },
     };
   }
 
@@ -330,9 +333,19 @@ export class OpenAIOAuthProvider implements OAuthServerProvider {
     for (const kind of ["access", "refresh"] as const) {
       const row = this.store.get<TokenPayload>(kind, request.token);
       if (row && row.family && row.payload.clientId === client.client_id) {
-        this.store.revokeFamily(row.family);
+        this.revokeGrant(row.family);
         return;
       }
     }
+  }
+
+  /** Removes every token of a grant and its owner record (the web app's Connections, and on replay). */
+  revokeGrant(family: string): void {
+    this.store.transaction(() => this.revokeGrantNow(family));
+  }
+
+  private revokeGrantNow(family: string): void {
+    this.store.revokeFamily(family);
+    this.users.deleteGrant(family);
   }
 }

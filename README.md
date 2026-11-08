@@ -3,30 +3,54 @@
 > [!IMPORTANT]
 > **This entire repository, including the application, design, tests, documentation, and deployment setup was made with AI.**
 
-A remote MCP server that gives an assistant OpenAI's image generation and editing, text-to-speech and
-transcription, with a media library and a spending limit. It is reachable over Streamable HTTP with OAuth 2.1, so
-that claude.ai can add it as a custom connector. The OAuth server, consent page, hardening and pipeline follow the
-paperless-mcp and mailbox-mcp wrappers; unlike those, the tools are implemented here directly against the OpenAI
-REST API (no upstream server, no OpenAI SDK).
+OpenAI's image generation and editing, text-to-speech and transcription for assistants and for people: a remote
+MCP server (Streamable HTTP with OAuth 2.1, so that claude.ai can add it as a custom connector) and a web app with
+the same tools. Everyone signs in with the OpenID provider (PocketID); everything made through either way lands in
+the user's own media library with its prompt, model, parameters, token usage, cost, duration and time, under one
+shared spending limit. The tools call the OpenAI REST API directly (no upstream server, no OpenAI SDK); sign-in,
+sessions and consent follow wayfinder, the hardening and pipeline follow the paperless-mcp and mailbox-mcp wrappers.
 
 ## How it works
 
 ```
-claude.ai ──HTTPS──▶ reverse proxy ──▶ :8080 openai-mcp (Node 24)
-                                         ├─ OAuth 2.1 server, consent page, SQLite in /data
-                                         ├─ /mcp: stateless Streamable HTTP, tool policy, spending limits
-                                         ├─ /media/<id>: signed, expiring download links
-                                         ├─ /upload/<id>: signed, single-use direct uploads
-                                         └─ fetch ──▶ OpenAI API (images, audio/speech, audio/transcriptions)
+claude.ai ─┐                            ┌─ /app: web app (React) and sign-in, consent pages
+browser  ──┴─HTTPS─▶ reverse proxy ─▶ :8080 openai-mcp (Node 24)
+                                       ├─ /api: JSON API for the web app (session cookie + CSRF token)
+                                       ├─ /mcp: stateless Streamable HTTP, OAuth 2.1 bearer tokens
+                                       ├─ /media/<id>: signed, expiring download links
+                                       ├─ /upload/<id>: signed, single-use direct uploads
+                                       ├─ SQLite and files in /data (users, grants, media, usage)
+                                       ├─ fetch ─▶ OpenID provider (PocketID): sign-in
+                                       └─ fetch ─▶ OpenAI API (images, audio/speech, audio/transcriptions)
 ```
 
 - Each `POST /mcp` builds a short-lived MCP server with the enabled tools. No session state is kept; `GET`/`DELETE
 /mcp` answer 405.
-- Generated images and speech, and input images, are stored in `/data/media` with metadata in `/data/media.db`.
-  Tool results carry the item's id and a signed link (`/media/<id>.<ext>?exp=…&sig=…`, HMAC-SHA-256 with
-  `/data/link.key`) that works in a browser without a token until it expires. Items are removed after the
-  retention period (checked hourly).
+- MCP tools and the web API call the same service (`src/service.ts`), so both record the same metadata.
+- Generated, edited and uploaded images, speech, recordings and transcripts are stored in `/data/media` with
+  metadata in `/data/media.db`. Results carry the item's id and a signed link (`/media/<id>.<ext>?exp=…&sig=…`,
+  HMAC-SHA-256 with `/data/link.key`) that works in a browser without a token until it expires. Items are removed
+  after the retention period (checked hourly).
 - `/health` is unauthenticated and never contacts OpenAI.
+
+## Web app
+
+`<PUBLIC_URL>/app/` (the root redirects there) signs in with the OpenID provider and offers:
+
+- **Create:** generate an image, edit or combine images (upload, drop or pick from the library; optional mask),
+  text to speech, and transcription of an uploaded or library recording, with the same options as the tools.
+- **Library:** the user's images, audio and transcripts from the web and from MCP, newest first, filtered by kind,
+  by where they were made (web or MCP) and by prompt text. Each item shows its prompt (and revised prompt), tool,
+  where it was made (web, or MCP with the client's name such as Claude), model, parameters, input and output tokens,
+  the time the OpenAI call took, cost, file type and size, creation time and retention, what it was made from and
+  what was made from it, with download, copy link, edit, transcribe and delete.
+- **Usage:** today's and this month's spend against the shared limits, the user's own spend, and the month by tool
+  and by user.
+- **Connections:** the MCP address to add to Claude, and the MCP clients the user connected, with disconnect.
+
+The library is private: users see, reuse and delete only their own items, on the web and through MCP. The tool
+policy applies to both; deleting items in the web app is always allowed for their owner, while the `delete_media`
+tool stays off by default.
 
 ## Tools
 
@@ -37,7 +61,7 @@ claude.ai ──HTTPS──▶ reverse proxy ──▶ :8080 openai-mcp (Node 24
 | `text_to_speech`   | on      | `AUDIO`   | Speech with voice, style instructions, format and speed; saved to the library       |
 | `transcribe_audio` | on      | `AUDIO`   | Audio or video file (URL, library id or base64, ≤ 25 MB) to text, srt, vtt or JSON  |
 | `create_upload`    | on      | `LIBRARY` | Signed single-use URL to send a local file with curl; returns a media id            |
-| `list_media`       | on      | `LIBRARY` | Library items newest first, filtered by kind or prompt text, with fresh links       |
+| `list_media`       | on      | `LIBRARY` | The user's items newest first, filtered by kind or prompt text, with fresh links    |
 | `get_media`        | on      | `LIBRARY` | One item with a fresh link; images inline                                           |
 | `get_usage`        | on      | `LIBRARY` | Estimated spend today and this month, limits, breakdown by tool                     |
 | `delete_media`     | off     | `DELETE`  | Delete one library item and its file                                                |
@@ -106,20 +130,28 @@ is never a valid media link), expire after `OPENAI_MCP_UPLOAD_TTL_MINUTES` and a
 file. The signature is checked before the body is read; the body is limited to `OPENAI_MCP_MAX_INPUT_MB` and must
 sniff as a supported image or audio type. The query string is never logged.
 
-**OAuth.** The server is its own authorization server for a single owner:
+**Sign-in.** The web app is an OpenID Connect relying party: authorization code flow with PKCE `S256`, `state` and
+`nonce`, a confidential client (`OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`) and validation of the ID token's issuer,
+audience, expiry and nonce. `OIDC_ALLOWED_EMAILS` limits who may sign in. Sessions are opaque random cookies
+(`__Host-openai_session`, HttpOnly, Secure, SameSite=Lax, 30 days); only their SHA-256 hashes are stored. Every
+changing API request needs the session's CSRF token in `X-CSRF-Token` and a same-origin or absent `Origin`; the
+pages send a strict CSP (`script-src 'self'`, no inline styles or scripts) and `X-Frame-Options: DENY`.
+
+**OAuth.** The server is its own authorization server for its signed-in users:
 
 - Dynamic client registration for public clients only: every client is registered with
   `token_endpoint_auth_method: none` and without a secret; 1–10 redirect URIs, HTTPS or `http://localhost` /
   `127.0.0.1` / `[::1]` loopback, no credentials or fragments. At most 1000 live registrations, one year each.
 - Authorization code flow with mandatory PKCE `S256`. The `resource` parameter, when sent, must name
   `<PUBLIC_URL>/mcp`. The only scope is `openai`.
-- The consent page (`/oauth/consent`) shows the client name and callback and asks for `MCP_ACCESS_KEY`. It is
-  CSRF-protected (per-request double-submit cookie, Origin check), sends a strict CSP and `no-store`, compares the
-  key in constant time and locks after 10 failed attempts within 15 minutes.
+- The consent page (`/app/oauth/consent`) requires a signed-in user (it sends the browser through the OpenID
+  sign-in first), shows the client name, the callback and the user it will act as, and binds the grant to that
+  user. It is CSRF-protected (session token, Origin check) and sends a strict CSP and `no-store`.
 - Opaque tokens: access tokens last one hour, refresh tokens 30 days and rotate on every use. Reusing a consumed
   refresh token or authorization code revokes the whole grant. `/revoke` is supported.
-- Only SHA-256 hashes of client IDs, codes and tokens are stored, in `/data/oauth.db` (mode 0600).
-- `Authorization: Bearer <MCP_ACCESS_KEY>` is also accepted on `/mcp` for clients without OAuth such as Claude Code.
+- Only SHA-256 hashes of client IDs, codes and tokens are stored, in `/data/oauth.db` (mode 0600), next to the
+  users, sessions and the owner of each grant. Disconnecting a client in the web app revokes its tokens at once.
+- There is no static access key: every MCP call acts for the user who approved the connection.
 - Unauthenticated requests get `401` with
   `WWW-Authenticate: Bearer resource_metadata="<PUBLIC_URL>/.well-known/oauth-protected-resource/mcp"`.
 - DNS-rebinding protection: the `Host` header must be the `PUBLIC_URL` host, a loopback name or one of
@@ -136,7 +168,12 @@ runs as `1000:1000` with a read-only root filesystem, a tmpfs `/tmp` and the `/d
 | Variable                         | Default                                             | Purpose                                                         |
 | -------------------------------- | --------------------------------------------------- | --------------------------------------------------------------- |
 | `PUBLIC_URL`                     | required                                            | Exact external HTTPS origin of this server, no path             |
-| `MCP_ACCESS_KEY`                 | required                                            | Owner key for consent and direct bearer access, ≥ 32 characters |
+| `OIDC_ISSUER`                    | required                                            | Issuer URL of the OpenID provider (PocketID)                    |
+| `OIDC_CLIENT_ID`                 | required                                            | Confidential client; callback `PUBLIC_URL/app/auth/callback`    |
+| `OIDC_CLIENT_SECRET`             | required                                            | Its secret                                                      |
+| `OIDC_SCOPES`                    | `openid email profile`                              | Requested scopes                                                |
+| `OIDC_ALLOWED_EMAILS`            |                                                     | Comma-separated addresses or `@domains`; empty allows everyone  |
+| `LEGACY_OWNER_EMAIL`             |                                                     | Verified e-mail that receives media and usage from before users |
 | `OPENAI_API_KEY`                 | required                                            | OpenAI project API key                                          |
 | `OPENAI_ORG_ID`, `_PROJECT_ID`   |                                                     | Optional `OpenAI-Organization` / `OpenAI-Project` headers       |
 | `OPENAI_BASE_URL`                | `https://api.openai.com/v1`                         | API base URL (tests use a fake)                                 |
@@ -161,23 +198,34 @@ runs as `1000:1000` with a read-only root filesystem, a tmpfs `/tmp` and the `/d
 | `LOG_LEVEL`                      | `info`                                              | `debug`, `info`, `warn`, `error`                                |
 | `PORT`                           | `8080`                                              | Listen port (all interfaces)                                    |
 
+## Set up the OpenID provider
+
+In PocketID, create an OIDC client named for this server, mark it confidential, and set its callback URL to
+`<PUBLIC_URL>/app/auth/callback`. Put its client ID and secret into `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`, and
+PocketID's URL into `OIDC_ISSUER`. Restrict access with PocketID's user groups or with `OIDC_ALLOWED_EMAILS`.
+
 ## Connect to claude.ai
 
 1. Deploy the image behind HTTPS and set `PUBLIC_URL` to that origin.
 2. In claude.ai open **Settings → Connectors → Add custom connector**, enter `<PUBLIC_URL>/mcp` and add it.
-3. claude.ai registers itself and opens the consent page. Check that the callback is
-   `https://claude.ai/api/mcp/auth_callback`, paste `MCP_ACCESS_KEY` and choose **Allow access**.
-4. Enable the connector in a chat. Remove the connector in claude.ai, or delete `/data/oauth.db` while the server is
-   stopped, to revoke all connections.
+3. claude.ai registers itself and opens the consent page; sign in with PocketID if asked. Check that the callback
+   is `https://claude.ai/api/mcp/auth_callback` and choose **Allow access**.
+4. Enable the connector in a chat. Disconnect it under **Connections** in the web app, or remove it in claude.ai.
 
 ## Claude Code
 
 ```sh
-claude mcp add --scope user --transport http openai "$OPENAI_MCP_URL/mcp" \
-  --header 'Authorization: Bearer ${OPENAI_MCP_ACCESS_KEY}'
+claude mcp add --scope user --transport http openai "$OPENAI_MCP_URL/mcp"
 ```
 
-Without the header it uses the OAuth flow with a loopback callback instead.
+Claude Code runs the OAuth flow with a loopback callback and opens the browser for sign-in and consent.
+
+## Upgrading from the single-owner version
+
+The access key is gone; set the `OIDC_*` variables instead. Existing claude.ai connections stop working and must be
+connected again once (their tokens belong to no user). Set `LEGACY_OWNER_EMAIL` to your PocketID e-mail address:
+on your first sign-in, all media and usage recorded before the upgrade move into your library. The databases in
+`/data` are upgraded in place.
 
 ## Gitea pipeline
 
@@ -187,13 +235,14 @@ Without the header it uses the OAuth flow with a loopback callback instead.
    its revision and source labels and upload it as a gzipped artifact kept for two days.
 2. **test** and **test-e2e**, in parallel: vitest unit tests (price table and limits, media library and signed
    links, URL fetching and address blocking, configuration and tool policy, OAuth provider, and the HTTP app with
-   every tool against a fake OpenAI API), and `scripts/test-container.sh`, which starts the fake API on loopback
-   and the built image read-only, as 1000:1000, without capabilities, with a dummy key, then runs
-   `scripts/e2e.mjs`: 401 challenge, discovery, registration, authorize, consent, PKCE token exchange, refresh
-   rotation and replay revocation, `initialize`, `tools/list`, an image generation and its signed link, refused
-   loopback URLs and `delete_media`, with an OAuth token and with the static key, a browser consent check in
-   Chromium, and persistence of grants and media across a restart. It also checks file modes in `/data` and that
-   the access key, the API key and a prompt never appear in the log.
+   every tool, the web API, sign-in and consent against a fake OpenAI API and a mock OpenID provider), and
+   `scripts/test-container.sh`, which starts the fake API and the mock provider on loopback and the built image
+   read-only, as 1000:1000, without capabilities, with dummy keys, then runs `scripts/e2e.mjs`: 401 challenge,
+   discovery, registration, authorize with sign-in, consent and denial, PKCE token exchange, refresh rotation and
+   replay revocation, `initialize`, `tools/list`, an image generation and its signed link, a direct upload, refused
+   loopback URLs and `delete_media`, the web app's page and API with MCP and web items in one library, a browser
+   sign-in and consent check in Chromium, and persistence of grants and media across a restart. It also checks file
+   modes in `/data` and that the client secret, the API key and a prompt never appear in the log.
 3. **publish-image** (pushes only): loads the tested artifact, never rebuilds, and pushes
    `<registry>/<owner>/<repo>:<full commit SHA>`, plus `:latest` on `main`.
 
@@ -218,7 +267,10 @@ services:
     restart: unless-stopped
     environment:
       PUBLIC_URL: https://openai-mcp.example.com
-      MCP_ACCESS_KEY: ${MCP_ACCESS_KEY}
+      OIDC_ISSUER: https://id.example.com
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      LEGACY_OWNER_EMAIL: you@example.com
       OPENAI_API_KEY: ${OPENAI_API_KEY}
       OPENAI_MCP_DAILY_LIMIT_USD: "5"
       OPENAI_MCP_MONTHLY_LIMIT_USD: "50"
@@ -241,9 +293,9 @@ volumes:
   data:
 ```
 
-Generate the access key with `openssl rand -base64 36`. Route your HTTPS reverse proxy to port 8080 and pass the
-original `Host` header (or list the internal name in `EXTRA_ALLOWED_HOSTS`). The `/media/` path must be reachable
-without authentication at the proxy, since the signature is its credential. Back up the `data` volume to keep the
+Route your HTTPS reverse proxy to port 8080 and pass the original `Host` header (or list the internal name in
+`EXTRA_ALLOWED_HOSTS`). The `/media/` and `/upload/` paths must be reachable without authentication at the proxy,
+since the signature is their credential, and request bodies up to `OPENAI_MCP_MAX_INPUT_MB` must be allowed. Back up the `data` volume to keep the
 media library and connections across rebuilds.
 
 ## Local development
@@ -256,7 +308,11 @@ npm test
 npm run build
 ```
 
-`docker-compose.yml` builds and runs the image locally on `127.0.0.1:8080` (set `MCP_ACCESS_KEY` and
+For the web app with live reload, run the mock OpenID provider (`node scripts/mock-oidc.mjs 9090`), the server
+with `OIDC_ISSUER=http://127.0.0.1:9090 OIDC_CLIENT_ID=openai-dev OIDC_CLIENT_SECRET=dev-secret
+PUBLIC_URL=http://localhost:8080 npm start`, and `npm run dev:web`, which proxies to it on port 5173.
+
+`docker-compose.yml` builds and runs the image locally on `127.0.0.1:8080` (set the `OIDC_*` variables and
 `OPENAI_API_KEY` in an untracked `.env`). To run the container test locally, build the image as `openai-mcp-ci:test`
 and run `TEST_IMAGE=openai-mcp-ci:test TEST_CONTAINER=openai-mcp-ci-local sh scripts/test-container.sh` inside a
 container that has Docker access (the script joins the current container's network namespace).

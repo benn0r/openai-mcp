@@ -57,6 +57,7 @@ describe("sniffAudio", () => {
 describe("Library", () => {
   it("stores files owner-only and lists newest first", () => {
     const first = library.add({
+      userId: "u1",
       kind: "image",
       mime: "image/png",
       data: PNG,
@@ -64,7 +65,13 @@ describe("Library", () => {
       prompt: "a red fox",
     });
     clock += 1;
-    const second = library.add({ kind: "audio", mime: "audio/mpeg", data: Buffer.from("ID3"), source: "speech" });
+    const second = library.add({
+      userId: "u1",
+      kind: "audio",
+      mime: "audio/mpeg",
+      data: Buffer.from("ID3"),
+      source: "speech",
+    });
     expect(isMediaId(first.id)).toBe(true);
     expect(first.id.startsWith("img_")).toBe(true);
     expect(second.id.startsWith("aud_")).toBe(true);
@@ -73,16 +80,16 @@ describe("Library", () => {
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(statSync(join(dir, "link.key")).mode & 0o777).toBe(0o600);
 
-    expect(library.list({ limit: 10 }).map((item) => item.id)).toEqual([second.id, first.id]);
-    expect(library.list({ limit: 10, kind: "image" }).map((item) => item.id)).toEqual([first.id]);
-    expect(library.list({ limit: 1 }).map((item) => item.id)).toEqual([second.id]);
-    expect(library.list({ limit: 10, before: second.id }).map((item) => item.id)).toEqual([first.id]);
-    expect(library.list({ limit: 10, query: "red" }).map((item) => item.id)).toEqual([first.id]);
-    expect(library.list({ limit: 10, query: "%" })).toEqual([]);
+    expect(library.list({ userId: "u1", limit: 10 }).map((item) => item.id)).toEqual([second.id, first.id]);
+    expect(library.list({ userId: "u1", limit: 10, kind: "image" }).map((item) => item.id)).toEqual([first.id]);
+    expect(library.list({ userId: "u1", limit: 1 }).map((item) => item.id)).toEqual([second.id]);
+    expect(library.list({ userId: "u1", limit: 10, before: second.id }).map((item) => item.id)).toEqual([first.id]);
+    expect(library.list({ userId: "u1", limit: 10, query: "red" }).map((item) => item.id)).toEqual([first.id]);
+    expect(library.list({ userId: "u1", limit: 10, query: "%" })).toEqual([]);
   });
 
   it("signs links that expire and survive a restart", () => {
-    const record = library.add({ kind: "image", mime: "image/png", data: PNG, source: "generated" });
+    const record = library.add({ userId: "u1", kind: "image", mime: "image/png", data: PNG, source: "generated" });
     const { url } = library.link(record);
     const parsed = new URL(url);
     expect(parsed.origin).toBe("https://mcp.example.com");
@@ -110,7 +117,7 @@ describe("Library", () => {
 
   it("caps links at the item's expiry and purges expired items", () => {
     library = create(1);
-    const record = library.add({ kind: "image", mime: "image/png", data: PNG, source: "generated" });
+    const record = library.add({ userId: "u1", kind: "image", mime: "image/png", data: PNG, source: "generated" });
     clock += 86400 - 60;
     expect(library.link(record).expires).toBe(record.expires);
     clock += 120;
@@ -121,17 +128,17 @@ describe("Library", () => {
 
   it("keeps items forever with retention 0 and deletes on request", () => {
     library = create(0);
-    const record = library.add({ kind: "image", mime: "image/png", data: PNG, source: "generated" });
+    const record = library.add({ userId: "u1", kind: "image", mime: "image/png", data: PNG, source: "generated" });
     expect(record.expires).toBeNull();
     clock += 10 * 365 * 86400;
     expect(library.get(record.id)?.id).toBe(record.id);
-    expect(library.delete(record.id)).toBe(true);
-    expect(library.delete(record.id)).toBe(false);
+    expect(library.delete(record.id, "u1")).toBe(true);
+    expect(library.delete(record.id, "u1")).toBe(false);
     expect(existsSync(join(dir, "media", `${record.id}.png`))).toBe(false);
   });
 
   it("issues signed single-use upload tickets that expire", () => {
-    const ticket = library.uploadTicket(900);
+    const ticket = library.uploadTicket("u1", 900);
     const url = new URL(ticket.url);
     expect(url.origin + url.pathname).toBe(`https://mcp.example.com/upload/${ticket.id}`);
     const exp = url.searchParams.get("exp")!;
@@ -147,18 +154,85 @@ describe("Library", () => {
     expect(library.verifyUpload(ticket.id, String(Number(exp) + 1), sig)).toBe(false);
     // An upload signature is not a media link signature and vice versa.
     expect(library.verifyLink(ticket.id, exp, sig)).toBeUndefined();
-    expect(library.consumeUpload(ticket.id)).toBe(true);
-    expect(library.consumeUpload(ticket.id)).toBe(false);
+    expect(library.consumeUpload(ticket.id)).toBe("u1");
+    expect(library.consumeUpload(ticket.id)).toBeUndefined();
     expect(library.verifyUpload(ticket.id, exp, sig)).toBe(false);
 
-    const late = library.uploadTicket(900);
+    const late = library.uploadTicket("u1", 900);
     const lateUrl = new URL(late.url);
     clock += 901;
     expect(library.verifyUpload(late.id, lateUrl.searchParams.get("exp")!, lateUrl.searchParams.get("sig")!)).toBe(
       false,
     );
-    expect(library.consumeUpload(late.id)).toBe(false);
+    expect(library.consumeUpload(late.id)).toBeUndefined();
     library.purge();
+  });
+
+  it("scopes items to their owner and records how they were made", () => {
+    const item = library.add({
+      userId: "u1",
+      kind: "image",
+      mime: "image/png",
+      data: PNG,
+      source: "generated",
+      channel: "mcp",
+      client: "Claude",
+      tool: "generate_image",
+      usage: { input_tokens: 10, output_tokens: 1056 },
+      durationMs: 1234.4,
+    });
+    const child = library.add({
+      userId: "u1",
+      kind: "text",
+      mime: "text/plain",
+      data: Buffer.from("hi"),
+      source: "transcript",
+      parents: [item.id],
+    });
+    expect(child.id).toMatch(/^txt_/);
+    expect(library.get(item.id, "u1")).toMatchObject({
+      channel: "mcp",
+      client: "Claude",
+      tool: "generate_image",
+      usage: { output_tokens: 1056 },
+      durationMs: 1234,
+    });
+    expect(library.get(item.id, "u2")).toBeUndefined();
+    expect(library.list({ userId: "u2", limit: 10 })).toEqual([]);
+    expect(library.delete(item.id, "u2")).toBe(false);
+    expect(library.children(item.id, "u1").map((entry) => entry.id)).toEqual([child.id]);
+    expect(library.children(item.id, "u2")).toEqual([]);
+    expect(library.list({ userId: "u1", channel: "web", limit: 10 })).toEqual([]);
+    // Signed links do not depend on the user.
+    const url = new URL(library.link(item).url);
+    expect(library.verifyLink(item.id, url.searchParams.get("exp")!, url.searchParams.get("sig")!)?.id).toBe(item.id);
+  });
+
+  it("upgrades a database from before users existed and lets the legacy owner claim it", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(
+      "CREATE TABLE media (id TEXT PRIMARY KEY, kind TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, " +
+        "source TEXT NOT NULL, model TEXT, prompt TEXT, params TEXT NOT NULL, parents TEXT NOT NULL, usd REAL, " +
+        "created REAL NOT NULL, expires REAL)",
+    );
+    db.exec("CREATE TABLE uploads (id TEXT PRIMARY KEY, expires REAL NOT NULL)");
+    db.prepare(
+      "INSERT INTO media (id, kind, mime, bytes, source, params, parents, created) VALUES ('img_AAAAAAAAAAAAAAAA', 'image', 'image/png', 1, 'generated', '{}', '[]', ?)",
+    ).run(clock);
+    const upgraded = new Library({
+      db,
+      dir: join(dir, "media2"),
+      keyPath: join(dir, "link.key"),
+      publicUrl: "https://mcp.example.com",
+      retentionDays: 0,
+      linkTtlSeconds: 3600,
+      now: () => clock,
+    });
+    expect(upgraded.list({ userId: "owner", limit: 10 })).toEqual([]);
+    expect(upgraded.claimUnowned("owner")).toBe(1);
+    expect(upgraded.list({ userId: "owner", limit: 10 }).map((item) => item.id)).toEqual(["img_AAAAAAAAAAAAAAAA"]);
+    expect(upgraded.claimUnowned("someone-else")).toBe(0);
+    expect(upgraded.uploadTicket("owner", 60).id).toMatch(/^upl_/);
   });
 
   it("rejects malformed ids", () => {

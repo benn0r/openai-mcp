@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { closeSync, chmodSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-export type GrantKind = "client" | "pending" | "code" | "access" | "refresh";
+export type GrantKind = "client" | "pending" | "code" | "access" | "refresh" | "login";
 
 export interface GrantRow<T> {
   payload: T;
@@ -21,7 +21,8 @@ export function digest(value: string): string {
 }
 
 export class GrantStore {
-  private readonly db: DatabaseSync;
+  /** Shared with the user store (users, sessions, grant owners) so that revocations stay atomic. */
+  readonly db: DatabaseSync;
 
   constructor(
     path: string,
@@ -61,6 +62,14 @@ export class GrantStore {
 
   markUsed(kind: GrantKind, secret: string): void {
     this.db.prepare("UPDATE grants SET used = 1 WHERE kind = ? AND key = ?").run(kind, digest(secret));
+  }
+
+  /** Consumes a single-use row (login state): returns its payload once, then it is gone. */
+  take<T>(kind: GrantKind, secret: string): T | undefined {
+    const row = this.get<T>(kind, secret);
+    if (!row) return undefined;
+    this.delete(kind, secret);
+    return row.payload;
   }
 
   delete(kind: GrantKind, secret: string): void {

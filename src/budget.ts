@@ -131,6 +131,16 @@ export interface SpendSummary {
   monthlyLimitUsd: number;
   unpricedCallsThisMonth: number;
   byTool: { tool: string; calls: number; usd: number }[];
+  /** This month, per user (ids; names are added by the caller). */
+  byUser: { userId: string | null; calls: number; usd: number }[];
+  /** The asking user's own spend, when a user is given. */
+  mine?: { todayUsd: number; monthUsd: number; byTool: { tool: string; calls: number; usd: number }[] };
+}
+
+/** Who made a call and how; recorded with every usage row. */
+export interface Caller {
+  userId: string;
+  channel: "mcp" | "web";
 }
 
 function round(value: number): number {
@@ -147,7 +157,15 @@ export class Budget {
       "CREATE TABLE IF NOT EXISTS usage (time REAL NOT NULL, tool TEXT NOT NULL, model TEXT NOT NULL, " +
         "usd REAL, units TEXT)",
     );
+    const columns = new Set((db.prepare("PRAGMA table_info(usage)").all() as { name: string }[]).map((c) => c.name));
+    if (!columns.has("user_id")) db.exec("ALTER TABLE usage ADD COLUMN user_id TEXT");
+    if (!columns.has("channel")) db.exec("ALTER TABLE usage ADD COLUMN channel TEXT");
     db.exec("CREATE INDEX IF NOT EXISTS usage_time ON usage(time)");
+  }
+
+  /** Gives usage from before users existed to the legacy owner. */
+  claimUnowned(userId: string): number {
+    return Number(this.db.prepare("UPDATE usage SET user_id = ? WHERE user_id IS NULL").run(userId).changes);
   }
 
   /** Start of the current day and month in the server's time zone (TZ), in epoch seconds. */
@@ -158,11 +176,26 @@ export class Budget {
     return { day: day.getTime() / 1000, month: month.getTime() / 1000 };
   }
 
-  private spentSince(since: number): number {
-    const row = this.db.prepare("SELECT coalesce(sum(usd), 0) AS usd FROM usage WHERE time >= ?").get(since) as {
-      usd: number;
-    };
+  private spentSince(since: number, userId?: string): number {
+    const row = (
+      userId === undefined
+        ? this.db.prepare("SELECT coalesce(sum(usd), 0) AS usd FROM usage WHERE time >= ?").get(since)
+        : this.db
+            .prepare("SELECT coalesce(sum(usd), 0) AS usd FROM usage WHERE time >= ? AND user_id = ?")
+            .get(since, userId)
+    ) as { usd: number };
     return Number(row.usd);
+  }
+
+  private byTool(since: number, userId?: string): { tool: string; calls: number; usd: number }[] {
+    const where = userId === undefined ? "time >= ?" : "time >= ? AND user_id = ?";
+    const params = userId === undefined ? [since] : [since, userId];
+    const rows = this.db
+      .prepare(
+        `SELECT tool, count(*) AS calls, coalesce(sum(usd), 0) AS usd FROM usage WHERE ${where} GROUP BY tool ORDER BY tool`,
+      )
+      .all(...params) as { tool: string; calls: number; usd: number }[];
+    return rows.map((row) => ({ tool: row.tool, calls: Number(row.calls), usd: round(Number(row.usd)) }));
   }
 
   /** An error message when the estimated cost would exceed a limit, otherwise undefined. */
@@ -180,19 +213,33 @@ export class Budget {
   }
 
   /** Records a completed call; usd undefined means OpenAI reported no usage to price it by. */
-  record(tool: string, model: string, usd: number | undefined, units: Record<string, unknown> = {}): void {
+  record(
+    tool: string,
+    model: string,
+    usd: number | undefined,
+    units: Record<string, unknown> = {},
+    caller?: Caller,
+  ): void {
     this.db
-      .prepare("INSERT INTO usage (time, tool, model, usd, units) VALUES (?, ?, ?, ?, ?)")
-      .run(this.now().getTime() / 1000, tool, model, usd ?? null, JSON.stringify(units));
+      .prepare("INSERT INTO usage (time, tool, model, usd, units, user_id, channel) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        this.now().getTime() / 1000,
+        tool,
+        model,
+        usd ?? null,
+        JSON.stringify(units),
+        caller?.userId ?? null,
+        caller?.channel ?? null,
+      );
   }
 
-  summary(): SpendSummary {
+  summary(userId?: string): SpendSummary {
     const { day, month } = this.periods();
-    const rows = this.db
+    const users = this.db
       .prepare(
-        "SELECT tool, count(*) AS calls, coalesce(sum(usd), 0) AS usd FROM usage WHERE time >= ? GROUP BY tool ORDER BY tool",
+        "SELECT user_id, count(*) AS calls, coalesce(sum(usd), 0) AS usd FROM usage WHERE time >= ? GROUP BY user_id ORDER BY usd DESC",
       )
-      .all(month) as { tool: string; calls: number; usd: number }[];
+      .all(month) as { user_id: string | null; calls: number; usd: number }[];
     const unpriced = this.db.prepare("SELECT count(*) AS n FROM usage WHERE time >= ? AND usd IS NULL").get(month) as {
       n: number;
     };
@@ -202,7 +249,17 @@ export class Budget {
       dailyLimitUsd: this.limits.dailyUsd,
       monthlyLimitUsd: this.limits.monthlyUsd,
       unpricedCallsThisMonth: Number(unpriced.n),
-      byTool: rows.map((row) => ({ tool: row.tool, calls: Number(row.calls), usd: round(Number(row.usd)) })),
+      byTool: this.byTool(month),
+      byUser: users.map((row) => ({ userId: row.user_id, calls: Number(row.calls), usd: round(Number(row.usd)) })),
+      ...(userId === undefined
+        ? {}
+        : {
+            mine: {
+              todayUsd: round(this.spentSince(day, userId)),
+              monthUsd: round(this.spentSince(month, userId)),
+              byTool: this.byTool(month, userId),
+            },
+          }),
     };
   }
 }

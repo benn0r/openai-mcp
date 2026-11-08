@@ -1,20 +1,22 @@
 {
   "name": "openai-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Remote Streamable-HTTP MCP server with OAuth 2.1 for OpenAI image generation, speech and transcription",
+  "description": "Remote Streamable-HTTP MCP server and web app with OAuth 2.1 and OpenID sign-in for OpenAI image generation, speech and transcription",
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && vite build",
     "start": "node dist/index.js",
-    "lint": "tsc --noEmit -p tsconfig.json",
+    "lint": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p web/tsconfig.json",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:server": "tsc -p tsconfig.build.json",
+    "dev:web": "vite"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
@@ -24,9 +26,16 @@
   "devDependencies": {
     "@types/express": "5.0.6",
     "@types/node": "24.19.1",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "lucide-react": "1.66.0",
     "playwright": "1.62.0",
     "prettier": "3.9.9",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "5.9.3",
+    "vite": "8.3.5",
     "vitest": "5.0.3"
   }
 }

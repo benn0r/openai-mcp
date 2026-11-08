@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { loadConfig, parsePublicUrl } from "../../src/config.js";
 import { enabledTools } from "../../src/policy.js";
 
-const BASE = { PUBLIC_URL: "https://mcp.example.com", MCP_ACCESS_KEY: "k".repeat(32), OPENAI_API_KEY: "sk-test" };
+const BASE = {
+  PUBLIC_URL: "https://mcp.example.com",
+  OIDC_ISSUER: "https://id.example.com",
+  OIDC_CLIENT_ID: "openai",
+  OIDC_CLIENT_SECRET: "secret",
+  OPENAI_API_KEY: "sk-test",
+};
 
 describe("loadConfig", () => {
   it("applies defaults", () => {
@@ -19,10 +25,33 @@ describe("loadConfig", () => {
     expect(config.linkTtlSeconds).toBe(86400);
     expect(config.allowUrlInput).toBe(true);
     expect(config.uploadTtlSeconds).toBe(900);
+    expect(config.oidc).toEqual({
+      issuer: "https://id.example.com",
+      clientId: "openai",
+      clientSecret: "secret",
+      scopes: "openid email profile",
+      allowedEmails: [],
+    });
+    expect(config.legacyOwnerEmail).toBeUndefined();
+  });
+
+  it("reads the OpenID settings", () => {
+    const config = loadConfig({
+      ...BASE,
+      OIDC_ISSUER: "https://id.example.com/application/o/openai/",
+      OIDC_ALLOWED_EMAILS: "Alex@Example.com, @example.org",
+      LEGACY_OWNER_EMAIL: " Alex@Example.com ",
+    });
+    expect(config.oidc.issuer).toBe("https://id.example.com/application/o/openai");
+    expect(config.oidc.allowedEmails).toEqual(["alex@example.com", "@example.org"]);
+    expect(config.legacyOwnerEmail).toBe("alex@example.com");
+    expect(() => loadConfig({ ...BASE, OIDC_ISSUER: "http://id.example.com" })).toThrow(/https/);
+    expect(() => loadConfig({ ...BASE, OIDC_ISSUER: undefined })).toThrow(/OIDC_ISSUER/);
   });
 
   it("requires the secrets and a valid public URL", () => {
-    expect(() => loadConfig({ ...BASE, MCP_ACCESS_KEY: "short" })).toThrow(/MCP_ACCESS_KEY/);
+    expect(() => loadConfig({ ...BASE, OIDC_CLIENT_ID: "" })).toThrow(/OIDC_CLIENT_ID/);
+    expect(() => loadConfig({ ...BASE, OIDC_CLIENT_SECRET: "" })).toThrow(/OIDC_CLIENT_SECRET/);
     expect(() => loadConfig({ ...BASE, OPENAI_API_KEY: "" })).toThrow(/OPENAI_API_KEY/);
     expect(() => parsePublicUrl("http://mcp.example.com")).toThrow(/https/);
     expect(() => parsePublicUrl("https://mcp.example.com/path")).toThrow(/origin/);

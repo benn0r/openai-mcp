@@ -8,9 +8,22 @@ export interface ModelConfig {
   allowed: string[];
 }
 
+export interface OidcConfig {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  scopes: string;
+  /** Lowercased e-mail addresses and "@domain" entries; empty allows every user the provider authenticates. */
+  allowedEmails: string[];
+}
+
 export interface AppConfig {
   publicUrl: string;
-  accessKey: string;
+  oidc: OidcConfig;
+  /** Verified e-mail of the user who receives media and usage recorded before users existed. */
+  legacyOwnerEmail?: string;
+  /** Built web app (index.html and assets/); defaults to dist/web next to the compiled server. */
+  webRoot?: string;
   host: string;
   port: number;
   dataDir: string;
@@ -53,6 +66,25 @@ export function parsePublicUrl(raw: string | undefined): string {
     throw new Error("PUBLIC_URL must be an origin without path, query, fragment or credentials");
   }
   return url.origin;
+}
+
+/** An http(s) URL without query or fragment; https unless loopback. Issuers may have a path. */
+function parseIssuer(raw: string | undefined): string {
+  if (!raw) throw new Error("OIDC_ISSUER is required (e.g. https://id.example.com)");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("OIDC_ISSUER is not a valid URL");
+  }
+  const loopback = LOOPBACK_HOSTS.includes(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+    throw new Error("OIDC_ISSUER must use https (http is only allowed for loopback tests)");
+  }
+  if (url.search || url.hash || url.username || url.password) {
+    throw new Error("OIDC_ISSUER must not have a query, fragment or credentials");
+  }
+  return url.href.replace(/\/+$/, "");
 }
 
 export function parseBool(raw: string | undefined): boolean | undefined {
@@ -99,8 +131,10 @@ function baseUrl(raw: string | undefined): string {
 }
 
 export function loadConfig(env: Env): AppConfig {
-  const accessKey = env.MCP_ACCESS_KEY ?? "";
-  if (accessKey.length < 32) throw new Error("MCP_ACCESS_KEY is required and must be at least 32 characters");
+  const clientId = env.OIDC_CLIENT_ID?.trim() ?? "";
+  const clientSecret = env.OIDC_CLIENT_SECRET ?? "";
+  if (!clientId) throw new Error("OIDC_CLIENT_ID is required");
+  if (!clientSecret) throw new Error("OIDC_CLIENT_SECRET is required");
   const apiKey = env.OPENAI_API_KEY ?? "";
   if (!apiKey) throw new Error("OPENAI_API_KEY is required");
   const port = Number.parseInt(env.PORT ?? "8080", 10);
@@ -112,7 +146,15 @@ export function loadConfig(env: Env): AppConfig {
   }
   return {
     publicUrl: parsePublicUrl(env.PUBLIC_URL),
-    accessKey,
+    oidc: {
+      issuer: parseIssuer(env.OIDC_ISSUER),
+      clientId,
+      clientSecret,
+      scopes: env.OIDC_SCOPES || "openid email profile",
+      allowedEmails: list(env.OIDC_ALLOWED_EMAILS).map((entry) => entry.toLowerCase()),
+    },
+    legacyOwnerEmail: env.LEGACY_OWNER_EMAIL?.trim().toLowerCase() || undefined,
+    webRoot: env.WEB_ROOT || undefined,
     host: env.HOST || "0.0.0.0",
     port,
     dataDir: env.DATA_DIR || "/data",

@@ -7,15 +7,17 @@ import type { Response } from "express";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   ACCESS_TTL,
-  CONSENT_MAX_FAILURES,
   OpenAIOAuthProvider,
   REFRESH_TTL,
+  principalOf,
   safeEqual,
   validateRedirectUri,
 } from "../../src/oauth/provider.js";
 import { GrantStore } from "../../src/oauth/store.js";
+import { Users } from "../../src/users.js";
 
-const KEY = "correct-horse-battery-staple-0123456789";
+/** The signed-in user who approves consent (set in beforeEach). */
+let KEY = "";
 const PUBLIC = "https://mcp.example.com";
 const CALLBACK = "https://claude.ai/api/mcp/auth_callback";
 
@@ -25,6 +27,7 @@ const challenge = createHash("sha256").update(verifier).digest("base64url");
 let clock = 1_000_000;
 let store: GrantStore;
 let provider: OpenAIOAuthProvider;
+let users: Users;
 
 function register(overrides: Partial<OAuthClientInformationFull> = {}): OAuthClientInformationFull {
   return provider.registerClient({
@@ -50,7 +53,7 @@ async function authorize(client: OAuthClientInformationFull, resource?: string):
     res,
   );
   const pending = new URL(location).searchParams.get("request");
-  expect(new URL(location).pathname).toBe("/oauth/consent");
+  expect(new URL(location).pathname).toBe("/app/oauth/consent");
   return pending!;
 }
 
@@ -67,7 +70,9 @@ async function codeFor(client: OAuthClientInformationFull): Promise<string> {
 beforeEach(() => {
   clock = 1_000_000;
   store = new GrantStore(":memory:", () => clock);
-  provider = new OpenAIOAuthProvider({ publicUrl: PUBLIC, accessKey: KEY, store, now: () => clock });
+  users = new Users(store.db, () => clock * 1000);
+  KEY = users.upsert({ issuer: "https://id.example.com", subject: "alex", email: "alex@example.com", name: "Alex" }).id;
+  provider = new OpenAIOAuthProvider({ publicUrl: PUBLIC, store, users, now: () => clock });
 });
 
 describe("dynamic client registration", () => {
@@ -120,9 +125,9 @@ describe("authorization", () => {
     expect(provider.consentView(pending)).toBeUndefined();
   });
 
-  it("rejects a wrong access key and keeps the request", async () => {
+  it("rejects an unknown user and keeps the request", async () => {
     const pending = await authorize(register());
-    expect(provider.decideConsent(pending, "allow", "wrong")).toMatchObject({ kind: "error", status: 401 });
+    expect(provider.decideConsent(pending, "allow", "nobody")).toMatchObject({ kind: "error", status: 403 });
     expect(provider.decideConsent(pending, "allow", KEY).kind).toBe("redirect");
     // The pending request is single-use.
     expect(provider.decideConsent(pending, "allow", KEY)).toMatchObject({ kind: "error", status: 400 });
@@ -134,13 +139,9 @@ describe("authorization", () => {
     expect(result.kind === "redirect" && new URL(result.location).searchParams.get("error")).toBe("access_denied");
   });
 
-  it("rate-limits failed key attempts", async () => {
-    const pending = await authorize(register());
-    for (let i = 0; i < CONSENT_MAX_FAILURES; i++) provider.decideConsent(pending, "allow", "wrong");
-    expect(provider.decideConsent(pending, "allow", KEY)).toMatchObject({ kind: "error", status: 429 });
-    clock += 15 * 60 + 1;
-    const fresh = await authorize(register());
-    expect(provider.decideConsent(fresh, "allow", KEY).kind).toBe("redirect");
+  it("shows the client name for the consent page", async () => {
+    const pending = await authorize(register({ client_name: "Claude Code" }));
+    expect(provider.consentView(pending)).toEqual({ clientName: "Claude Code", redirectUri: CALLBACK });
   });
 
   it("compares in constant time without length leaks breaking equality", () => {
@@ -165,6 +166,8 @@ describe("tokens", () => {
     expect(tokens.token_type).toBe("Bearer");
     const info = await provider.verifyAccessToken(tokens.access_token);
     expect(info.clientId).toBe(client.client_id);
+    expect(principalOf(info)).toEqual({ userId: KEY, clientName: "Claude" });
+    expect(users.connections(KEY).map((connection) => connection.clientName)).toEqual(["Claude"]);
     expect(info.resource?.href).toBe(`${PUBLIC}/mcp`);
     clock += ACCESS_TTL + 1;
     await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow();
@@ -227,10 +230,14 @@ describe("tokens", () => {
     await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow();
   });
 
-  it("accepts the static access key as a bearer token", async () => {
-    const info = await provider.verifyAccessToken(KEY);
-    expect(info.token).toBe("static");
-    await expect(provider.verifyAccessToken(KEY + "x")).rejects.toThrow();
+  it("invalidates tokens when the connection is removed", async () => {
+    const client = register();
+    const tokens = await provider.exchangeAuthorizationCode(client, await codeFor(client));
+    const [connection] = users.connections(KEY);
+    provider.revokeGrant(connection!.id);
+    await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow();
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow();
+    expect(users.connections(KEY)).toEqual([]);
   });
 });
 

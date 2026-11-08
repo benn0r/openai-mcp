@@ -1,4 +1,10 @@
-/** Express application: discovery, OAuth endpoints, consent page, /health, signed /media links and /mcp. */
+/**
+ * Express application: discovery, OAuth endpoints, /health, signed /media links, direct /upload, /mcp, and the
+ * web app with its sign-in pages (/app) and JSON API (/api).
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { authorizationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/authorize.js";
 import { tokenHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/token.js";
@@ -7,21 +13,30 @@ import { revocationHandler } from "@modelcontextprotocol/sdk/server/auth/handler
 import { metadataHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/metadata.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createApiRouter } from "./api.js";
+import { createAuthRouter, sessionMiddleware } from "./auth.js";
 import { LOOPBACK_HOSTS, type AppConfig } from "./config.js";
 import { log } from "./log.js";
 import { sniffAudio, sniffImage } from "./media.js";
-import { OpenAIOAuthProvider, SCOPE, newSecret, safeEqual } from "./oauth/provider.js";
-import { digest } from "./oauth/store.js";
-import { createMcpServer, type ToolDeps } from "./tools.js";
+import { OpenAIOAuthProvider, SCOPE } from "./oauth/provider.js";
+import type { OidcClient } from "./oidc.js";
+import { InputError, type MediaService } from "./service.js";
+import { createMcpServer } from "./tools.js";
+import type { User, Users } from "./users.js";
+import { WEB_BASE, WEB_HOME } from "./web-paths.js";
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 export interface AppDeps {
-  config: Pick<AppConfig, "publicUrl" | "extraAllowedHosts" | "trustProxy">;
+  config: Pick<AppConfig, "publicUrl" | "extraAllowedHosts" | "trustProxy" | "oidc" | "legacyOwnerEmail" | "webRoot">;
   provider: OpenAIOAuthProvider;
-  tools: ToolDeps;
+  users: Users;
+  oidc: OidcClient;
+  service: MediaService;
+  /** Enabled tools; the web app offers the same features. */
+  allowed: Set<string>;
 }
 
 /** Hostname of a Host header value (port stripped, IPv6 brackets kept). */
@@ -52,80 +67,10 @@ export function originAllowed(origin: string | undefined, publicUrl: string): bo
   }
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-}
+const DEFAULT_WEB_ROOT = join(dirname(fileURLToPath(import.meta.url)), "web");
 
-function readCookie(req: Request, name: string): string {
-  for (const part of (req.headers.cookie ?? "").split(";")) {
-    const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
-  }
-  return "";
-}
-
-function consentHeaders(res: Response, callbackOrigin?: string): void {
-  // Chromium also applies form-action to the redirect that follows the POST, so the callback origin is allowed.
-  const formAction = callbackOrigin ? `'self' ${callbackOrigin}` : "'self'";
-  res.set({
-    "Cache-Control": "no-store",
-    // no-referrer would make browsers send `Origin: null` on the consent form POST.
-    "Referrer-Policy": "same-origin",
-    "X-Frame-Options": "DENY",
-    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
-  });
-}
-
-function messagePage(res: Response, status: number, message: string): void {
-  consentHeaders(res);
-  res
-    .status(status)
-    .type("html")
-    .send(
-      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenAI MCP</title></head><body><main><h1>OpenAI MCP</h1><p role="alert">${escapeHtml(message)}</p></main></body></html>`,
-    );
-}
-
-export function renderConsent(clientName: string, redirectUri: string, csrf: string, error?: string): string {
-  const alert = error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : "";
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Connect OpenAI MCP</title>
-<style>
-body{font:17px/1.5 system-ui,sans-serif;background:#f6f6f3;color:#1f2420;margin:0}
-main{max-width:34rem;margin:6vh auto;padding:1.5rem;background:#fff;border:1px solid #d8d8d0;border-radius:8px}
-label{display:block;font-weight:600;margin-top:1rem}
-input{box-sizing:border-box;width:100%;font:inherit;padding:.6rem;margin:.4rem 0;border:1px solid #767676;border-radius:4px}
-button{font:inherit;padding:.6rem 1.1rem;margin:.6rem .4rem 0 0;border-radius:4px;border:1px solid #1f2420;cursor:pointer}
-button[value=allow]{background:#1f4d2e;color:#fff}
-.uri{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:.9em}
-.error{color:#9b1c1c;font-weight:600}
-@media (prefers-color-scheme:dark){body{background:#151816;color:#e8e8e3}main{background:#1f2420;border-color:#3a3f3b}input{background:#151816;color:#e8e8e3}button{background:#2a302c;color:#e8e8e3;border-color:#e8e8e3}}
-</style>
-</head>
-<body>
-<main>
-<h1>Connect OpenAI MCP</h1>
-${alert}
-<p><strong>${escapeHtml(clientName)}</strong> requests access to generate and edit images, create speech and transcribe audio with this server&#39;s OpenAI account, which costs money, and to read its media library. Only approve a connection you started yourself.</p>
-<p>After approval you return to: <span class="uri">${escapeHtml(redirectUri)}</span></p>
-<form method="post">
-<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-<label for="key">Access key</label>
-<input id="key" name="key" type="password" autocomplete="off" maxlength="512" aria-describedby="key-help">
-<p id="key-help">The access key stays on this server; the client receives a separate, revocable token.</p>
-<button type="submit" name="decision" value="allow">Allow access</button>
-<button type="submit" name="decision" value="deny">Deny</button>
-</form>
-</main>
-</body>
-</html>`;
-}
-
-export function createApp({ config, provider, tools }: AppDeps): express.Express {
+export function createApp({ config, provider, users, oidc, service, allowed: features }: AppDeps): express.Express {
+  const { library, budget } = service;
   const app = express();
   const publicUrl = provider.publicUrl;
   const allowed = allowedHostnames(publicUrl, config.extraAllowedHosts);
@@ -192,58 +137,6 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
   );
   app.use("/revoke", revocationHandler({ provider }));
 
-  const cookieName = (pending: string) => `openai_mcp_csrf_${digest(pending).slice(0, 16)}`;
-  const secureCookie = publicUrl.startsWith("https://");
-
-  app.get("/oauth/consent", (req, res) => {
-    const pending = typeof req.query.request === "string" ? req.query.request : "";
-    const view = provider.consentView(pending);
-    if (!view) return messagePage(res, 400, "This authorization request expired. Start the connection again.");
-    const csrf = newSecret();
-    consentHeaders(res, new URL(view.redirectUri).origin);
-    res.cookie(cookieName(pending), csrf, {
-      httpOnly: true,
-      secure: secureCookie,
-      sameSite: "strict",
-      path: "/oauth/consent",
-      maxAge: 600_000,
-    });
-    res.type("html").send(renderConsent(view.clientName, view.redirectUri, csrf));
-  });
-
-  app.post("/oauth/consent", express.urlencoded({ extended: false, limit: "4kb" }), (req, res) => {
-    const pending = typeof req.query.request === "string" ? req.query.request : "";
-    const view = provider.consentView(pending);
-    if (!view) return messagePage(res, 400, "This authorization request expired. Start the connection again.");
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const csrf = typeof body.csrf === "string" ? body.csrf : "";
-    const cookie = readCookie(req, cookieName(pending));
-    // Privacy settings can still turn the Origin into "null"; the CSRF token and SameSite cookie protect the form then.
-    const origin = req.headers.origin;
-    const originOk = origin === undefined || origin === "null" || origin === publicUrl;
-    if (!csrf || !cookie || !safeEqual(csrf, cookie) || !originOk) {
-      return messagePage(res, 403, "Invalid form submission. Reload the page and try again.");
-    }
-    const decision = typeof body.decision === "string" ? body.decision : "";
-    const key = typeof body.key === "string" ? body.key : "";
-    const result = provider.decideConsent(pending, decision, key);
-    if (result.kind === "redirect") {
-      log("info", "consent", { decision: decision === "allow" ? "allow" : "deny" });
-      consentHeaders(res, new URL(view.redirectUri).origin);
-      res.clearCookie(cookieName(pending), { path: "/oauth/consent" });
-      return res.redirect(303, result.location);
-    }
-    if (result.status === 401) {
-      log("warn", "consent rejected: invalid access key");
-      consentHeaders(res, new URL(view.redirectUri).origin);
-      return res
-        .status(401)
-        .type("html")
-        .send(renderConsent(view.clientName, view.redirectUri, csrf, result.message));
-    }
-    return messagePage(res, result.status, result.message);
-  });
-
   const bearer = requireBearerAuth({
     verifier: provider,
     resourceMetadataUrl: `${publicUrl}/.well-known/oauth-protected-resource/mcp`,
@@ -262,7 +155,7 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
     const id = String(req.params.file).replace(/\.[a-z0-9]+$/, "");
     const exp = typeof req.query.exp === "string" ? req.query.exp : "";
     const sig = typeof req.query.sig === "string" ? req.query.sig : "";
-    const record = tools.library.verifyLink(id, exp, sig);
+    const record = library.verifyLink(id, exp, sig);
     if (!record) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -276,7 +169,7 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
       "Referrer-Policy": "no-referrer",
       "Cross-Origin-Resource-Policy": "cross-origin",
     });
-    res.send(tools.library.read(record));
+    res.send(library.read(record));
   });
 
   // Direct uploads to a signed, single-use URL from create_upload (e.g. `curl -T photo.jpg "<url>"`). The
@@ -285,38 +178,40 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
     const exp = typeof req.query.exp === "string" ? req.query.exp : "";
     const sig = typeof req.query.sig === "string" ? req.query.sig : "";
     res.set("Cache-Control", "no-store");
-    if (!tools.library.verifyUpload(String(req.params.id), exp, sig)) {
+    if (!library.verifyUpload(String(req.params.id), exp, sig)) {
       res.status(404).json({ error: "not_found", message: "This upload URL is invalid, used or expired." });
       return;
     }
     next();
   };
-  const uploadBody = express.raw({ type: () => true, limit: tools.config.maxInputBytes });
+  const uploadBody = express.raw({ type: () => true, limit: service.config.maxInputBytes });
   const upload = (req: Request, res: Response) => {
     const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
     if (data.length === 0) {
       res.status(400).json({ error: "invalid_request", message: "The request body is empty; send the file itself." });
       return;
     }
-    const image = sniffImage(data);
-    const audio = image ? undefined : sniffAudio(data);
-    if (!image && !audio) {
+    // Check the type before using up the ticket, so that a wrong file can be replaced.
+    if (!sniffImage(data) && !sniffAudio(data)) {
       res.status(415).json({
         error: "unsupported_media_type",
         message: "Send a PNG, JPEG or WebP image or an mp3, mp4, m4a, wav, webm, ogg or flac file.",
       });
       return;
     }
-    if (!tools.library.consumeUpload(String(req.params.id))) {
+    const userId = library.consumeUpload(String(req.params.id));
+    if (!userId) {
       res.status(404).json({ error: "not_found", message: "This upload URL is invalid, used or expired." });
       return;
     }
-    const record = tools.library.add({
-      kind: image ? "image" : "audio",
-      mime: (image ?? audio)!,
-      data,
-      source: "input",
-    });
+    let record;
+    try {
+      record = service.storeUpload({ userId, channel: "mcp", client: "upload" }, data);
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      res.status(415).json({ error: "unsupported_media_type", message: error.message });
+      return;
+    }
     log("info", "upload", { kind: record.kind, bytes: record.bytes });
     res.status(201).json({ media_id: record.id, kind: record.kind, mime: record.mime, bytes: record.bytes });
   };
@@ -325,7 +220,7 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
 
   // Inputs (images to edit, audio to transcribe) can arrive base64-encoded.
   app.post("/mcp", originCheck, bearer, express.json({ limit: "50mb" }), async (req, res) => {
-    const server = createMcpServer(tools);
+    const server = createMcpServer({ service, allowed: features });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();
@@ -353,6 +248,68 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
   };
   app.get("/mcp", originCheck, bearer, notAllowed);
   app.delete("/mcp", originCheck, bearer, notAllowed);
+
+  // ---- Web app: sign-in pages and consent (/app), JSON API (/api), single-page app (/app) ----
+
+  /** Items and usage recorded before users existed go to the configured owner on their first verified sign-in. */
+  const onLogin = (user: User, emailVerified: boolean) => {
+    if (!config.legacyOwnerEmail || !emailVerified || user.email?.toLowerCase() !== config.legacyOwnerEmail) return;
+    const media = library.claimUnowned(user.id);
+    const usage = budget.claimUnowned(user.id);
+    if (media || usage) log("info", "legacy media claimed", { media, usage });
+  };
+
+  app.get("/", (_req, res) => {
+    res.redirect(302, WEB_HOME);
+  });
+  // Consent links issued before the move to /app.
+  app.all("/oauth/consent", (req, res) => {
+    res.redirect(307, `${WEB_BASE}${req.originalUrl}`);
+  });
+  app.use(WEB_BASE, createAuthRouter({ config, users, oidc, provider, onLogin }));
+  app.use(
+    "/api",
+    sessionMiddleware(users, publicUrl),
+    createApiRouter({ service, users, provider, allowed: features, publicUrl }),
+  );
+
+  const webRoot = config.webRoot ?? DEFAULT_WEB_ROOT;
+  app.use(
+    `${WEB_BASE}/assets`,
+    express.static(join(webRoot, "assets"), { immutable: true, maxAge: "365d", index: false, fallthrough: false }),
+  );
+  app.get(["/favicon.svg", `${WEB_BASE}/favicon.svg`], (_req, res, next) => {
+    res.set("Cache-Control", "public, max-age=86400");
+    res.sendFile("favicon.svg", { root: webRoot, dotfiles: "deny" }, (error) => {
+      if (error && !res.headersSent) next();
+    });
+  });
+  const indexPath = join(webRoot, "index.html");
+  let indexHtml: string | undefined;
+  app.get(/^\/app(\/.*)?$/, (req, res, next) => {
+    if (!req.accepts("html")) return next();
+    indexHtml ??= existsSync(indexPath) ? readFileSync(indexPath, "utf8") : undefined;
+    if (!indexHtml) return next();
+    res.set({
+      "Cache-Control": "no-cache",
+      "Referrer-Policy": "same-origin",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' data: blob:",
+        "media-src 'self' blob:",
+        "connect-src 'self'",
+        "font-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+      ].join("; "),
+    });
+    res.type("html").send(indexHtml);
+  });
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: "not_found" });
