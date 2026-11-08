@@ -1,6 +1,6 @@
 // End-to-end check against a running container (with the fake OpenAI API): 401 challenge, discovery, the
 // complete OAuth flow (DCR, authorize, consent, PKCE token exchange, refresh rotation), the tool list, an image
-// generation, its signed link and the refusal of internal URLs.
+// generation, its signed link, a direct upload and the refusal of internal URLs.
 // Usage: BASE_URL=http://127.0.0.1:8080 ACCESS_KEY=... node scripts/e2e.mjs [--save-state FILE | --check-state FILE]
 // --save-state stores a further access token and a media link; --check-state verifies both (after a restart).
 import { createHash, randomBytes } from "node:crypto";
@@ -13,6 +13,7 @@ assert.ok(key, "ACCESS_KEY is required");
 const callback = "https://claude.ai/api/mcp/auth_callback";
 
 const EXPECTED_TOOLS = [
+  "create_upload",
   "edit_image",
   "generate_image",
   "get_media",
@@ -80,6 +81,21 @@ async function checkTools(token, label) {
   assert.equal((await fetch(forged)).status, 404);
   lastImage = image;
 
+  // Direct upload: a signed single-use URL takes the raw file and returns a media id that edit_image accepts.
+  const png = Buffer.from(await (await fetch(image.url)).arrayBuffer());
+  const ticket = JSON.parse(
+    (await rpcResult(token, "tools/call", { name: "create_upload", arguments: {} })).content[0].text,
+  );
+  const uploaded = await fetch(ticket.upload_url, { method: "PUT", body: png });
+  assert.equal(uploaded.status, 201, `upload returned ${uploaded.status}`);
+  const { media_id: uploadedId } = await uploaded.json();
+  assert.equal((await fetch(ticket.upload_url, { method: "PUT", body: png })).status, 404, "upload URL reused");
+  const edited = await rpcResult(token, "tools/call", {
+    name: "edit_image",
+    arguments: { prompt: "e2e-secret-prompt", quality: "low", inline: false, images: [{ media_id: uploadedId }] },
+  });
+  assert.ok(!edited.isError, `edit_image of an upload failed: ${JSON.stringify(edited.content)}`);
+
   const internal = await rpcResult(token, "tools/call", {
     name: "edit_image",
     arguments: { prompt: "x", images: [{ url: `${base}/health` }] },
@@ -90,7 +106,7 @@ async function checkTools(token, label) {
     (await rpcResult(token, "tools/call", { name: "get_usage", arguments: {} })).content[0].text,
   );
   assert.ok(usage.todayUsd > 0);
-  step(`${label}: initialize, tools/list, generate_image, signed link and refused calls`);
+  step(`${label}: initialize, tools/list, generate_image, signed link, upload and refused calls`);
 }
 
 if (process.argv[2] === "--check-state") {
