@@ -17,6 +17,7 @@ export const FEATURES: readonly Feature[] = [
   { group: "IMAGE", tool: "edit_image", enabledByDefault: true },
   { group: "AUDIO", tool: "text_to_speech", enabledByDefault: true },
   { group: "AUDIO", tool: "transcribe_audio", enabledByDefault: true },
+  { group: "LIBRARY", tool: "create_upload", enabledByDefault: true },
   { group: "LIBRARY", tool: "list_media", enabledByDefault: true },
   { group: "LIBRARY", tool: "get_media", enabledByDefault: true },
   { group: "LIBRARY", tool: "get_usage", enabledByDefault: true },

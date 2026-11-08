@@ -16,6 +16,7 @@ claude.ai ──HTTPS──▶ reverse proxy ──▶ :8080 openai-mcp (Node 24
                                          ├─ OAuth 2.1 server, consent page, SQLite in /data
                                          ├─ /mcp: stateless Streamable HTTP, tool policy, spending limits
                                          ├─ /media/<id>: signed, expiring download links
+                                         ├─ /upload/<id>: signed, single-use direct uploads
                                          └─ fetch ──▶ OpenAI API (images, audio/speech, audio/transcriptions)
 ```
 
@@ -35,6 +36,7 @@ claude.ai ──HTTPS──▶ reverse proxy ──▶ :8080 openai-mcp (Node 24
 | `edit_image`       | on      | `IMAGE`   | Edit or combine 1–16 images (library id, link, public URL or base64), optional mask |
 | `text_to_speech`   | on      | `AUDIO`   | Speech with voice, style instructions, format and speed; saved to the library       |
 | `transcribe_audio` | on      | `AUDIO`   | Audio or video file (URL, library id or base64, ≤ 25 MB) to text, srt, vtt or JSON  |
+| `create_upload`    | on      | `LIBRARY` | Signed single-use URL to send a local file with curl; returns a media id            |
 | `list_media`       | on      | `LIBRARY` | Library items newest first, filtered by kind or prompt text, with fresh links       |
 | `get_media`        | on      | `LIBRARY` | One item with a fresh link; images inline                                           |
 | `get_usage`        | on      | `LIBRARY` | Estimated spend today and this month, limits, breakdown by tool                     |
@@ -44,6 +46,20 @@ Images are returned inline (up to `OPENAI_MCP_INLINE_MAX_BYTES` each) so the ass
 Speech is returned as a link only. Flags are `OPENAI_MCP_ENABLE_<TOOL>=true|false` (e.g.
 `OPENAI_MCP_ENABLE_DELETE_MEDIA=true`); group switches `OPENAI_MCP_ENABLE_IMAGE`, `_AUDIO`, `_LIBRARY` and
 `_DELETE` apply below tool flags.
+
+### Sending local files
+
+Avoid base64 `data` for anything but tiny files: the assistant has to write the encoded file out as output
+tokens, so a 1 MB photo is roughly a million tokens and takes far too long. Instead:
+
+- **Assistants with a shell (Claude Code):** call `create_upload`, then run the returned command, e.g.
+  `curl -sS --fail-with-body -T photo.jpg '<upload_url>'`. The server answers
+  `{"media_id": "img_…", "kind": "image", …}`; pass that id to `edit_image` or `transcribe_audio`. The URL is valid
+  for `OPENAI_MCP_UPLOAD_TTL_MINUTES` (default 15), accepts one file of up to `OPENAI_MCP_MAX_INPUT_MB` (PUT or POST,
+  raw body), and only PNG, JPEG and WebP images and mp3, mp4, m4a, wav, webm, ogg and flac files (detected from the
+  content). A rejected file does not use up the URL. A reverse proxy in front of the server must allow request
+  bodies of that size.
+- **Files that are online:** pass a public `url`.
 
 claude.ai cannot hand files the user attached in a chat to a connector. To edit a user's photo or transcribe a
 recording, give the assistant a public URL (for example a share link) or use an item already in the library.
@@ -84,6 +100,11 @@ inputs.
 after `OPENAI_MCP_LINK_TTL_HOURS` (default 24) or with the item. Anyone holding a link can download that one item
 until it expires. Deleting `link.key` while the server is stopped invalidates every link. Downloads are served
 with their stored type, `nosniff` and a sandboxing CSP.
+
+**Upload URLs** from `create_upload` are signed with the same key (with a separate purpose, so an upload signature
+is never a valid media link), expire after `OPENAI_MCP_UPLOAD_TTL_MINUTES` and are used up by the first stored
+file. The signature is checked before the body is read; the body is limited to `OPENAI_MCP_MAX_INPUT_MB` and must
+sniff as a supported image or audio type. The query string is never logged.
 
 **OAuth.** The server is its own authorization server for a single owner:
 
@@ -132,6 +153,7 @@ runs as `1000:1000` with a read-only root filesystem, a tmpfs `/tmp` and the `/d
 | `OPENAI_MCP_INLINE_MAX_BYTES`    | `3500000`                                           | Largest image returned inline; `0` returns links only           |
 | `OPENAI_MCP_MAX_INPUT_MB`        | `25`                                                | Largest input file                                              |
 | `OPENAI_MCP_ALLOW_URL_INPUT`     | `true`                                              | Allow public URLs as inputs                                     |
+| `OPENAI_MCP_UPLOAD_TTL_MINUTES`  | `15`                                                | Lifetime of `create_upload` URLs                                |
 | `OPENAI_MCP_ENABLE_<TOOL/GROUP>` | see tool table                                      | Tool policy                                                     |
 | `EXTRA_ALLOWED_HOSTS`            |                                                     | Comma-separated extra `Host` names (proxy rewriting Host)       |
 | `TRUST_PROXY`                    | `loopback, linklocal, uniquelocal`                  | Express `trust proxy` for client IPs                            |

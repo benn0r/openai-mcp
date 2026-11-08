@@ -51,6 +51,9 @@ export const EXTENSIONS: Record<string, string> = {
   "audio/flac": "flac",
   "audio/wav": "wav",
   "audio/L16": "pcm",
+  "audio/mp4": "m4a",
+  "audio/webm": "webm",
+  "video/mp4": "mp4",
 };
 
 /** Image type from magic bytes; only the formats the OpenAI image endpoints accept. */
@@ -65,7 +68,22 @@ export function sniffImage(data: Buffer): string | undefined {
   return undefined;
 }
 
+/** Audio or video type from magic bytes; only containers the OpenAI transcription endpoint accepts. */
+export function sniffAudio(data: Buffer): string | undefined {
+  const ascii = (start: number, end: number) => (data.length >= end ? data.toString("latin1", start, end) : "");
+  if (ascii(0, 3) === "ID3" || (data.length >= 2 && data[0] === 0xff && (data[1]! & 0xe0) === 0xe0)) {
+    return "audio/mpeg";
+  }
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "audio/wav";
+  if (ascii(0, 4) === "OggS") return "audio/ogg";
+  if (ascii(0, 4) === "fLaC") return "audio/flac";
+  if (data.length >= 4 && data.readUInt32BE(0) === 0x1a45dfa3) return "audio/webm";
+  if (ascii(4, 8) === "ftyp") return /^(M4A |M4B |M4P )$/.test(ascii(8, 12)) ? "audio/mp4" : "video/mp4";
+  return undefined;
+}
+
 const ID_PATTERN = /^(img|aud)_[A-Za-z0-9_-]{16}$/;
+const UPLOAD_PATTERN = /^upl_[A-Za-z0-9_-]{16}$/;
 
 export function isMediaId(value: string): boolean {
   return ID_PATTERN.test(value);
@@ -135,6 +153,7 @@ export class Library {
         "parents TEXT NOT NULL, usd REAL, created REAL NOT NULL, expires REAL)",
     );
     this.db.exec("CREATE INDEX IF NOT EXISTS media_created ON media(created)");
+    this.db.exec("CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, expires REAL NOT NULL)");
   }
 
   /** The link signing key, created owner-only on first start. Deleting it invalidates every link. */
@@ -240,8 +259,9 @@ export class Library {
     return true;
   }
 
-  /** Removes expired items and their files; returns how many were removed. */
+  /** Removes expired items and their files, and expired upload tickets; returns how many items were removed. */
   purge(): number {
+    this.db.prepare("DELETE FROM uploads WHERE expires <= ?").run(this.now());
     const rows = this.db
       .prepare("SELECT id, mime FROM media WHERE expires IS NOT NULL AND expires <= ?")
       .all(this.now()) as unknown as Pick<MediaRecord, "id" | "mime">[];
@@ -252,8 +272,38 @@ export class Library {
     return rows.length;
   }
 
-  private signature(id: string, expires: number): string {
-    return createHmac("sha256", this.key).update(`${id}.${expires}`).digest("base64url");
+  private signature(id: string, expires: number, purpose = "media"): string {
+    // Media links keep their original message format so that links issued before uploads existed stay valid.
+    const message = purpose === "media" ? `${id}.${expires}` : `${purpose}.${id}.${expires}`;
+    return createHmac("sha256", this.key).update(message).digest("base64url");
+  }
+
+  /**
+   * A signed, single-use upload URL valid for ttlSeconds. The client sends the file there directly (PUT or POST,
+   * raw body), so the file never has to pass through the assistant as base64.
+   */
+  uploadTicket(ttlSeconds: number): { id: string; url: string; expires: number } {
+    const id = `upl_${randomBytes(12).toString("base64url")}`;
+    const expires = Math.floor(this.now() + ttlSeconds);
+    this.db.prepare("INSERT INTO uploads (id, expires) VALUES (?, ?)").run(id, expires);
+    const url = `${this.publicUrl}/upload/${id}?exp=${expires}&sig=${this.signature(id, expires, "upload")}`;
+    return { id, url, expires };
+  }
+
+  /** Whether an upload URL is signed, unexpired and not used yet. Does not use it up. */
+  verifyUpload(id: string, exp: string, sig: string): boolean {
+    if (!UPLOAD_PATTERN.test(id) || !/^\d{1,12}$/.test(exp)) return false;
+    const expires = Number(exp);
+    if (expires <= this.now()) return false;
+    if (!safeEqual(sig, this.signature(id, expires, "upload"))) return false;
+    return this.db.prepare("SELECT 1 FROM uploads WHERE id = ? AND expires > ?").get(id, this.now()) !== undefined;
+  }
+
+  /** Uses up an upload ticket; false when it was already used or has expired. */
+  consumeUpload(id: string): boolean {
+    return (
+      Number(this.db.prepare("DELETE FROM uploads WHERE id = ? AND expires > ?").run(id, this.now()).changes) === 1
+    );
   }
 
   /** A signed download link valid for linkTtlSeconds (never beyond the item's own expiry). */

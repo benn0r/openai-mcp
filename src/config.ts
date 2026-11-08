@@ -31,6 +31,7 @@ export interface AppConfig {
   inlineMaxBytes: number;
   maxInputBytes: number;
   allowUrlInput: boolean;
+  uploadTtlSeconds: number;
 }
 
 export const LOOPBACK_HOSTS: readonly string[] = ["localhost", "127.0.0.1", "[::1]", "::1"];
@@ -142,5 +143,6 @@ export function loadConfig(env: Env): AppConfig {
     inlineMaxBytes: number(env, "OPENAI_MCP_INLINE_MAX_BYTES", 3_500_000, 0, 20_000_000),
     maxInputBytes: number(env, "OPENAI_MCP_MAX_INPUT_MB", 25, 1, 50) * 1024 * 1024,
     allowUrlInput: parseBool(env.OPENAI_MCP_ALLOW_URL_INPUT) ?? true,
+    uploadTtlSeconds: number(env, "OPENAI_MCP_UPLOAD_TTL_MINUTES", 15, 1, 24 * 60) * 60,
   };
 }

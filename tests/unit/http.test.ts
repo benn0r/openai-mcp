@@ -195,6 +195,7 @@ describe("HTTP application", () => {
     expect(init.result.instructions).toMatch(/media library/);
     const list = await body(await rpc(KEY, "tools/list"));
     expect(list.result.tools.map((tool: { name: string }) => tool.name).sort()).toEqual([
+      "create_upload",
       "delete_media",
       "edit_image",
       "generate_image",
@@ -306,6 +307,45 @@ describe("HTTP application", () => {
     expect(fromLibrary.isError).toBeFalsy();
     const unsupported = await call("transcribe_audio", { audio: { data: "aGVsbG8=", filename: "notes.txt" } });
     expect(unsupported.content[0].text).toMatch(/Unsupported audio type/);
+  });
+
+  it("accepts direct uploads to a signed single-use URL", async () => {
+    const ticket = summary(await call("create_upload", {}));
+    expect(ticket.curl).toContain(ticket.upload_url);
+    const url = local(ticket.upload_url);
+
+    const html = await fetch(url, { method: "PUT", body: "<html>" });
+    expect(html.status).toBe(415);
+    const empty = await fetch(url, { method: "PUT", body: "" });
+    expect(empty.status).toBe(400);
+
+    // A rejected file does not use up the ticket.
+    const put = await fetch(url, { method: "PUT", body: Buffer.from(PNG_B64, "base64") });
+    expect(put.status).toBe(201);
+    const stored = await body(put);
+    expect(stored).toMatchObject({ kind: "image", mime: "image/png" });
+    expect((await fetch(url, { method: "PUT", body: Buffer.from(PNG_B64, "base64") })).status).toBe(404);
+
+    const edited = await call("edit_image", { prompt: "add a hat", images: [{ media_id: stored.media_id }] });
+    expect(edited.isError).toBeFalsy();
+    expect(summary(edited).images[0].parents).toEqual([stored.media_id]);
+
+    const audioTicket = summary(await call("create_upload", {}));
+    const posted = await fetch(local(audioTicket.upload_url), {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: Buffer.from("\0\0\0\x20ftypM4A \0\0fake-audio", "latin1"),
+    });
+    expect(posted.status).toBe(201);
+    const audio = await body(posted);
+    expect(audio).toMatchObject({ kind: "audio", mime: "audio/mp4" });
+    const transcript = await call("transcribe_audio", { audio: { media_id: audio.media_id } });
+    expect(transcript.isError).toBeFalsy();
+    expect(fake.requests.at(-1)!.body.toString("latin1")).toContain('filename="audio.m4a"');
+
+    const forged = new URL(url);
+    forged.searchParams.set("sig", "x".repeat(43));
+    expect((await fetch(forged, { method: "PUT", body: Buffer.from(PNG_B64, "base64") })).status).toBe(404);
   });
 
   it("passes OpenAI errors through as tool errors", async () => {

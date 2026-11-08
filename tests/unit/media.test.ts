@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Library, isMediaId, sniffImage } from "../../src/media.js";
+import { Library, isMediaId, sniffAudio, sniffImage } from "../../src/media.js";
 import { PNG_B64 } from "../support/fake-openai.mjs";
 
 const PNG = Buffer.from(PNG_B64, "base64");
@@ -36,6 +36,21 @@ describe("sniffImage", () => {
     expect(sniffImage(Buffer.from("RIFF\0\0\0\0WEBPVP8 "))).toBe("image/webp");
     expect(sniffImage(Buffer.from("GIF89a"))).toBeUndefined();
     expect(sniffImage(Buffer.from("<svg"))).toBeUndefined();
+  });
+});
+
+describe("sniffAudio", () => {
+  it("detects the containers the transcription endpoint accepts", () => {
+    expect(sniffAudio(Buffer.from("ID3\x04\0"))).toBe("audio/mpeg");
+    expect(sniffAudio(Buffer.from([0xff, 0xfb, 0x90, 0x00]))).toBe("audio/mpeg");
+    expect(sniffAudio(Buffer.from("RIFF\0\0\0\0WAVEfmt "))).toBe("audio/wav");
+    expect(sniffAudio(Buffer.from("OggS\0\x02"))).toBe("audio/ogg");
+    expect(sniffAudio(Buffer.from("fLaC\0\0"))).toBe("audio/flac");
+    expect(sniffAudio(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01]))).toBe("audio/webm");
+    expect(sniffAudio(Buffer.from("\0\0\0\x20ftypM4A \0\0"))).toBe("audio/mp4");
+    expect(sniffAudio(Buffer.from("\0\0\0\x20ftypisom\0\0"))).toBe("video/mp4");
+    expect(sniffAudio(Buffer.from("hello world"))).toBeUndefined();
+    expect(sniffAudio(Buffer.from("<html>"))).toBeUndefined();
   });
 });
 
@@ -113,6 +128,37 @@ describe("Library", () => {
     expect(library.delete(record.id)).toBe(true);
     expect(library.delete(record.id)).toBe(false);
     expect(existsSync(join(dir, "media", `${record.id}.png`))).toBe(false);
+  });
+
+  it("issues signed single-use upload tickets that expire", () => {
+    const ticket = library.uploadTicket(900);
+    const url = new URL(ticket.url);
+    expect(url.origin + url.pathname).toBe(`https://mcp.example.com/upload/${ticket.id}`);
+    const exp = url.searchParams.get("exp")!;
+    const sig = url.searchParams.get("sig")!;
+    expect(library.verifyUpload(ticket.id, exp, sig)).toBe(true);
+    expect(
+      library.verifyUpload(
+        ticket.id,
+        exp,
+        sig.replace(/^./, (c) => (c === "A" ? "B" : "A")),
+      ),
+    ).toBe(false);
+    expect(library.verifyUpload(ticket.id, String(Number(exp) + 1), sig)).toBe(false);
+    // An upload signature is not a media link signature and vice versa.
+    expect(library.verifyLink(ticket.id, exp, sig)).toBeUndefined();
+    expect(library.consumeUpload(ticket.id)).toBe(true);
+    expect(library.consumeUpload(ticket.id)).toBe(false);
+    expect(library.verifyUpload(ticket.id, exp, sig)).toBe(false);
+
+    const late = library.uploadTicket(900);
+    const lateUrl = new URL(late.url);
+    clock += 901;
+    expect(library.verifyUpload(late.id, lateUrl.searchParams.get("exp")!, lateUrl.searchParams.get("sig")!)).toBe(
+      false,
+    );
+    expect(library.consumeUpload(late.id)).toBe(false);
+    library.purge();
   });
 
   it("rejects malformed ids", () => {

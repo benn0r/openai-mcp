@@ -25,6 +25,7 @@ export type ToolConfig = Pick<
   | "inlineMaxBytes"
   | "maxInputBytes"
   | "allowUrlInput"
+  | "uploadTtlSeconds"
 >;
 
 export interface ToolDeps {
@@ -81,7 +82,7 @@ const AUDIO_TYPES: Record<string, string> = {
 };
 
 export const INSTRUCTIONS = `Generates and edits images with OpenAI image models, turns text into speech and transcribes audio.
-Generated images and speech are saved in a media library (ids like img_… and aud_…) and come with a signed download link that expires; show the link when the user needs the file. Pass an id back to edit_image instead of re-sending image data. Every call costs money and counts against a daily and monthly limit: use the default quality unless the user asks for more, generate one image unless asked for several, and call get_usage when the user asks about costs.`;
+Generated images and speech are saved in a media library (ids like img_… and aud_…) and come with a signed download link that expires; show the link when the user needs the file. Pass an id back to edit_image instead of re-sending image data. To use a local file, prefer a public URL or, when you can run shell commands, create_upload and send the file with curl; base64 data has to be written out token by token and is only practical for files of a few kilobytes. Every call costs money and counts against a daily and monthly limit: use the default quality unless the user asks for more, generate one image unless asked for several, and call get_usage when the user asks about costs.`;
 
 /** An error whose message is safe to show to the assistant. */
 class InputError extends Error {}
@@ -90,7 +91,12 @@ const fileRef = z
   .object({
     media_id: z.string().optional().describe("Id of an item in the media library (img_… or aud_…)."),
     url: z.string().optional().describe("Public http(s) URL to download, or a link returned by this server."),
-    data: z.string().optional().describe("Base64-encoded file content (no data: prefix)."),
+    data: z
+      .string()
+      .optional()
+      .describe(
+        "Base64-encoded file content (no data: prefix). Very slow beyond a few KB; prefer url or create_upload.",
+      ),
     filename: z.string().max(128).optional().describe("File name for base64 data, used to detect the audio type."),
   })
   .describe("Exactly one of media_id, url or data.");
@@ -419,7 +425,7 @@ export function createMcpServer(deps: ToolDeps): McpServer {
       {
         title: "Transcribe audio",
         description:
-          "Transcribe speech in an audio or video file (mp3, mp4, m4a, wav, webm, ogg, flac; up to 25 MB) to text. Pass a public URL, a media id or base64 data.",
+          "Transcribe speech in an audio or video file (mp3, mp4, m4a, wav, webm, ogg, flac; up to 25 MB) to text. Pass a public URL or a media id (from create_upload for local files); base64 data only for tiny files.",
         inputSchema: {
           audio: fileRef,
           model: enumOf(config.transcriptionModels.allowed)
@@ -471,6 +477,33 @@ export function createMcpServer(deps: ToolDeps): McpServer {
           return { content: [text(transcript + footer)] };
         },
       ),
+    );
+  }
+
+  if (allowed.has("create_upload")) {
+    server.registerTool(
+      "create_upload",
+      {
+        title: "Create upload URL",
+        description:
+          "Get a signed, single-use URL to send a local image or audio file straight to the media library, much faster than base64 data. Only useful when you can run shell commands (e.g. Claude Code): run the returned curl command; it answers with the media_id to pass to edit_image or transcribe_audio.",
+        inputSchema: {},
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      run("create_upload", async () => {
+        const ticket = library.uploadTicket(config.uploadTtlSeconds);
+        return {
+          content: [
+            text({
+              upload_url: ticket.url,
+              expires: iso(ticket.expires),
+              max_bytes: config.maxInputBytes,
+              curl: `curl -sS --fail-with-body -T <file> '${ticket.url}'`,
+              note: "Accepts one PNG, JPEG or WebP image or mp3, mp4, m4a, wav, webm, ogg or flac file. The response is JSON with media_id.",
+            }),
+          ],
+        };
+      }),
     );
   }
 

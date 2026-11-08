@@ -18,6 +18,7 @@ describe("loadConfig", () => {
     expect(config.monthlyLimitUsd).toBe(50);
     expect(config.linkTtlSeconds).toBe(86400);
     expect(config.allowUrlInput).toBe(true);
+    expect(config.uploadTtlSeconds).toBe(900);
   });
 
   it("requires the secrets and a valid public URL", () => {
@@ -50,6 +51,7 @@ describe("loadConfig", () => {
 describe("tool policy", () => {
   it("enables everything but delete by default", () => {
     expect([...enabledTools({})].sort()).toEqual([
+      "create_upload",
       "edit_image",
       "generate_image",
       "get_media",

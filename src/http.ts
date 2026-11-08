@@ -9,6 +9,7 @@ import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middlew
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { LOOPBACK_HOSTS, type AppConfig } from "./config.js";
 import { log } from "./log.js";
+import { sniffAudio, sniffImage } from "./media.js";
 import { OpenAIOAuthProvider, SCOPE, newSecret, safeEqual } from "./oauth/provider.js";
 import { digest } from "./oauth/store.js";
 import { createMcpServer, type ToolDeps } from "./tools.js";
@@ -278,6 +279,50 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
     res.send(tools.library.read(record));
   });
 
+  // Direct uploads to a signed, single-use URL from create_upload (e.g. `curl -T photo.jpg "<url>"`). The
+  // signature is checked before the body is read; the ticket is used up only by a file that was stored.
+  const uploadTicket = (req: Request, res: Response, next: NextFunction) => {
+    const exp = typeof req.query.exp === "string" ? req.query.exp : "";
+    const sig = typeof req.query.sig === "string" ? req.query.sig : "";
+    res.set("Cache-Control", "no-store");
+    if (!tools.library.verifyUpload(String(req.params.id), exp, sig)) {
+      res.status(404).json({ error: "not_found", message: "This upload URL is invalid, used or expired." });
+      return;
+    }
+    next();
+  };
+  const uploadBody = express.raw({ type: () => true, limit: tools.config.maxInputBytes });
+  const upload = (req: Request, res: Response) => {
+    const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (data.length === 0) {
+      res.status(400).json({ error: "invalid_request", message: "The request body is empty; send the file itself." });
+      return;
+    }
+    const image = sniffImage(data);
+    const audio = image ? undefined : sniffAudio(data);
+    if (!image && !audio) {
+      res.status(415).json({
+        error: "unsupported_media_type",
+        message: "Send a PNG, JPEG or WebP image or an mp3, mp4, m4a, wav, webm, ogg or flac file.",
+      });
+      return;
+    }
+    if (!tools.library.consumeUpload(String(req.params.id))) {
+      res.status(404).json({ error: "not_found", message: "This upload URL is invalid, used or expired." });
+      return;
+    }
+    const record = tools.library.add({
+      kind: image ? "image" : "audio",
+      mime: (image ?? audio)!,
+      data,
+      source: "input",
+    });
+    log("info", "upload", { kind: record.kind, bytes: record.bytes });
+    res.status(201).json({ media_id: record.id, kind: record.kind, mime: record.mime, bytes: record.bytes });
+  };
+  app.put("/upload/:id", uploadTicket, uploadBody, upload);
+  app.post("/upload/:id", uploadTicket, uploadBody, upload);
+
   // Inputs (images to edit, audio to transcribe) can arrive base64-encoded.
   app.post("/mcp", originCheck, bearer, express.json({ limit: "50mb" }), async (req, res) => {
     const server = createMcpServer(tools);
@@ -315,7 +360,9 @@ export function createApp({ config, provider, tools }: AppDeps): express.Express
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const status = (error as { status?: number }).status ?? 500;
     if (status >= 500) log("error", "unhandled error", { error: errorMessage(error) });
-    if (!res.headersSent) res.status(status).json({ error: status >= 500 ? "server_error" : "invalid_request" });
+    if (res.headersSent) return;
+    if (status === 413) res.status(413).json({ error: "too_large", message: "The file exceeds the size limit." });
+    else res.status(status).json({ error: status >= 500 ? "server_error" : "invalid_request" });
   });
   return app;
 }
